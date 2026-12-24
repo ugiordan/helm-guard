@@ -1,14 +1,13 @@
 # Rules Reference
 
-helm-guard implements 51 checks across 9 categories. Each check operates at a specific parser tier.
+helm-guard registers 50 rules across 9 categories. Active checks operate on chart files or template source.
 
 ## Parser tiers
 
 | Tier | Files | Parser | Reliability |
 |------|-------|--------|-------------|
 | Tier 1 | Chart.yaml, values.yaml, Chart.lock, values.schema.json | ruamel.yaml (structured YAML) | High, no false negatives |
-| Tier 2 | templates/*.yaml, templates/*.tpl | Line-by-line text scanning with regex | May miss complex patterns |
-| Tier 3 | Rendered output (via `helm template`) | YAML parsing of rendered manifests | Requires helm CLI, opt-in |
+| Tier 2 | `templates/` (all files, including `.tpl`) | Static template-action inspection, text patterns, and recoverable YAML documents | May miss complex patterns |
 
 ---
 
@@ -30,13 +29,15 @@ helm-guard implements 51 checks across 9 categories. Each check operates at a sp
 - **Detects**: Chart has dependencies in Chart.yaml but no Chart.lock
 - **Remediation**: Run `helm dependency build` to generate Chart.lock
 
-### HLM-PIN-003: Mutable image tag in values.yaml
+### HLM-PIN-003: Image without digest pin
 
 - **Severity**: MEDIUM
 - **CWE**: CWE-829
 - **Tier**: 1
-- **Detects**: Image-related keys with mutable tags (no `@sha256:` digest)
+- **Detects**: Identifiable image references without a valid `@sha256:` pin. Explicit version tags are still mutable. Registry settings, pull policies, and pull secrets are not image references.
 - **Remediation**: Pin images to digest
+
+A separate `digest` or missing tag may depend on chart logic. This check cannot establish the effective image reference in those cases.
 
 ### HLM-PIN-004: OLM subscription channel not version-pinned
 
@@ -54,33 +55,33 @@ helm-guard implements 51 checks across 9 categories. Each check operates at a sp
 - **Detects**: Chart.yaml `version` field missing or not following strict SemVer format (`MAJOR.MINOR.PATCH`)
 - **Remediation**: Use SemVer format (e.g., `1.2.3`)
 
-### HLM-PIN-006: Mutable image tag in values
+### HLM-PIN-006: Floating image tag
 
 - **Severity**: HIGH
 - **CWE**: CWE-829
 - **Tier**: 1
-- **Detects**: Image `tag` keys set to `latest` or empty string in values.yaml when a sibling `repository` key exists. Mutable tags silently change the deployed image, enabling supply chain attacks.
-- **Remediation**: Pin image to a specific version tag or use `@sha256:` digest.
+- **Detects**: Explicit `latest` or an explicitly empty tag in a recognized split image configuration without a digest pin. An empty tag can lead to `latest` if the template leaves the image untagged. Reports once in place of HLM-PIN-003 when both apply.
+- **Remediation**: Pin image to `@sha256:` digest.
 
 ---
 
 ## Injection (HLM-INJ)
 
-### HLM-INJ-001: tpl function usage
+### HLM-INJ-001: Untrusted or unresolved tpl source
 
-- **Severity**: CRITICAL
+- **Severity**: CRITICAL for user-influenced template text; HIGH for unresolved sources
 - **CWE**: CWE-94
 - **Tier**: 2
-- **Detects**: Any `tpl` function call in template files. The `tpl` function executes its input as a Go template, enabling arbitrary code execution.
-- **Remediation**: Avoid `tpl` entirely. Use direct value interpolation.
+- **Detects**: User-influenced or unresolved template text supplied to `tpl`. Literal chart-authored text and verified bundled files are exempt at the outer call; nested calls are still checked. Values supplied as the execution context are separate from the template text.
+- **Remediation**: Keep template code in the chart and pass configurable values as data.
 
-### HLM-INJ-002: Values in shell script without quote
+### HLM-INJ-002: Values interpolated into shell source
 
 - **Severity**: HIGH
 - **CWE**: CWE-78
 - **Tier**: 2
-- **Detects**: `.Values.*` inside `sh -c`, `bash -c`, or `script:` blocks without pipe to `quote`/`squote`
-- **Remediation**: Pipe values through `quote` in shell contexts
+- **Detects**: Values emitted into a recognized shell command string or `script:` block. Template control actions and later shell arguments are excluded. Shell structure created dynamically by templates may require manual review.
+- **Remediation**: Pass values as process arguments, or use quoted shell expansion of environment variables in a static script. Sprig `quote` and `squote` do not provide general shell escaping.
 
 ### HLM-INJ-003: Values in resource name without length control
 
@@ -252,10 +253,10 @@ helm-guard implements 51 checks across 9 categories. Each check operates at a sp
 
 ### HLM-OLM-003: Operator in privileged namespace
 
-- **Severity**: MEDIUM
+- **Severity**: HIGH
 - **CWE**: CWE-269
-- **Tier**: 1 + 2
-- **Detects**: Operator namespace in configurable `privileged_namespaces` list
+- **Tier**: 2
+- **Detects**: Confirmed `operators.coreos.com` Subscription and ClusterServiceVersion objects whose `metadata.namespace` is in `privileged_namespaces`, resolved directly or through `include "name" (dict ...)` call-site bindings. These objects are reported here instead of under `HLM-NS-001`.
 - **Remediation**: Use dedicated namespace
 
 ### HLM-OLM-004: Automatic approval with unstable channel
@@ -285,24 +286,17 @@ helm-guard implements 51 checks across 9 categories. Each check operates at a sp
 
 ## Namespace (HLM-NS)
 
-### HLM-NS-001: Resource in privileged namespace (render mode)
+### HLM-NS-001: Resource in privileged namespace
 
-- **Severity**: HIGH
+- **Severity**: LOW
 - **CWE**: CWE-269
-- **Tier**: 3 (requires `--render`)
-- **Detects**: Rendered resources in configurable `privileged_namespaces` list
-- **Remediation**: Deploy to dedicated namespaces
+- **Tier**: 2
+- **Detects**: Resources whose explicit `metadata.namespace` resolves to a name in `privileged_namespaces`, including resources whose kind or API version cannot be resolved. Confirmed OLM installations are covered by `HLM-OLM-003`.
+- **Remediation**: Use a dedicated namespace for the resource.
 
-!!! info
-    This check only runs when `--render` is used. It is a superset of kube-linter's `use-namespace` check.
+Both rules inspect plain YAML, template string literals, and direct `.Values` strings from `values.yaml` (including `quote` and `squote`). A whole-resource `if` is supported. For a single `if`/`else` or `else if`, both arms must identify one resource with the same namespace declaration before the scanner reports it once. Other control flow (`range`, `with`, field-level conditionals, nested `if`) is parsed conservatively with branch content included; a finding describes the chart source, not which branch runs. Objects instantiated through `include "name" (dict ...)` are resolved when the dict-literal bindings and the define body's identity fields are statically known; the finding points at the include call site and names the defining template. An undecidable branch around identity fields declines the whole expansion. Unused namespace values and unresolved namespaces, including `.Release.Namespace`, do not establish placement.
 
-### HLM-NS-002: Release namespace without schema restriction
-
-- **Severity**: MEDIUM
-- **CWE**: CWE-269
-- **Tier**: 2 + 1
-- **Detects**: Templates use `.Release.Namespace` but values.schema.json doesn't constrain namespace values
-- **Remediation**: Add namespace constraints in values.schema.json
+`HLM-NS-002` is retired. `values.schema.json` validates `.Values`; the release namespace comes from Helm release options.
 
 ---
 

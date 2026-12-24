@@ -42,10 +42,10 @@ helm-guard /path/to/chart --fail-on HIGH --format sarif --output results.sarif
 Helm Chart Security Scan: ./my-chart
 Found 4 issue(s)
 
-[CRITICAL] HLM-INJ-001: tpl function usage
+[CRITICAL] HLM-INJ-001: Untrusted or unresolved tpl source
   File: ./my-chart/templates/deployment.yaml:28
-  Template uses 'tpl' function which executes input as a Go template, enabling arbitrary code execution.
-  Fix: Avoid 'tpl' entirely. Use direct value interpolation instead.
+  '.Values.extraConfig' can supply the template text evaluated by tpl.
+  Fix: Use chart-authored template text and pass configurable values as data.
 
 [HIGH] HLM-PIN-001: Chart dependency with SemVer range
   File: ./my-chart/Chart.yaml:8
@@ -57,8 +57,8 @@ Found 4 issue(s)
   Chart has values.yaml but no values.schema.json. Values are not type-checked.
   Fix: Add values.schema.json with type constraints for all user-facing values
 
-[MEDIUM] HLM-PIN-003: Mutable image tag in values.yaml
+[HIGH] HLM-PIN-006: Floating image tag
   File: ./my-chart/values.yaml:5
-  Image value at 'image.tag' is 'latest' (no @sha256: digest). Pin to a digest.
-  Fix: Pin images to digest (e.g., image: registry.io/repo@sha256:abc123...)
+  Image at 'image.tag' uses 'registry.example.com/app:latest' without a valid SHA-256 digest.
+  Fix: Pin the image to its manifest digest using @sha256:<digest>.
 ```

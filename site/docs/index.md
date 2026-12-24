@@ -15,7 +15,7 @@ Static security analysis for Helm chart supply chain integrity
 
 ## How It Works
 
-helm-guard uses a three-tier parser to analyze Helm charts without requiring the helm CLI. It checks Chart.yaml, values.yaml, and template files for supply chain risks that rendered-manifest scanners miss.
+helm-guard analyzes Helm charts without requiring the Helm CLI. It checks Chart.yaml, values.yaml, and template files for supply chain risks that rendered-manifest scanners miss.
 
 ```mermaid
 graph LR
@@ -26,8 +26,8 @@ graph LR
     end
 
     subgraph "helm-guard"
-        D["Tier 1: YAML Parser"] --> F[37 Security Checks]
-        E["Tier 2: Regex Scanner"] --> F
+        D["Tier 1: YAML Parser"] --> F[Security Checks]
+        E["Tier 2: Template Scanner"] --> F
         F --> G[FP Suppression]
     end
 
@@ -48,9 +48,8 @@ graph LR
 **Pipeline:**
 
 1. **Tier 1 (YAML)** parses Chart.yaml, values.yaml, Chart.lock, values.schema.json with ruamel.yaml
-2. **Tier 2 (Regex)** scans template files as text for injection patterns (tpl, lookup, env)
-3. **51 Security Checks** across 9 categories detect pinning, injection, trust, hooks, OLM, and CVE-based risks
-4. **Tier 3 (Render)** optionally runs `helm template` for rendered manifest checks (opt-in via `--render`)
+2. **Tier 2 (Templates)** analyzes template source without executing it
+3. **Security checks** detect pinning, injection, trust, hooks, OLM, and CVE-based risks
 
 ---
 
@@ -64,9 +63,9 @@ $ helm-guard charts/my-chart --format text
 Helm Chart Security Scan: charts/my-chart
 Found 3 issue(s)
 
-[CRITICAL] HLM-INJ-001: tpl function usage in templates
+[CRITICAL] HLM-INJ-001: Untrusted or unresolved tpl source
   File: templates/deployment.yaml:42
-  Template uses tpl function enabling arbitrary template code execution
+  '.Values.extraConfig' can supply the template text evaluated by tpl.
   Fix: Avoid tpl. Use direct value interpolation.
 
 [HIGH] HLM-PIN-001: Chart dependency with SemVer range
@@ -116,7 +115,7 @@ helm-guard is the only tool that performs **chart-level supply chain analysis**.
 
     ---
 
-    Detects tpl (CRITICAL), lookup, env/expandenv, getHostByName, and .Files.Get with user-controlled paths. All backed by real CVEs.
+    Detects user-influenced `tpl` source (CRITICAL), lookup, env/expandenv, getHostByName, and .Files.Get with user-controlled paths. Includes CVE-backed checks (CVE-2020-11013, CVE-2023-25165).
 
 -   :material-file-certificate:{ .lg .middle } **CVE-Based Checks**
 
@@ -136,7 +135,7 @@ helm-guard is the only tool that performs **chart-level supply chain analysis**.
 
 ## What Gets Detected
 
-51 checks across 9 categories:
+50 registered rules across 9 categories:
 
 | Category | Checks | Examples |
 |----------|--------|---------|
@@ -146,7 +145,7 @@ helm-guard is the only tool that performs **chart-level supply chain analysis**.
 | **Hooks** | HLM-HOOK-001..003 | SecurityContext, delete policy, post-renderer scripts |
 | **OLM** | HLM-OLM-001..004 | Auto-approval, community catalog, privileged namespace, unstable channels |
 | **Provenance** | HLM-PROV-001 | Missing chart signature |
-| **Namespace** | HLM-NS-001..002 | Privileged namespace, release namespace schema |
+| **Namespace** | HLM-NS-001 | Resources explicitly targeting privileged namespaces |
 | **Dependencies** | HLM-DEP-001..004 | Security overrides, version conflicts, typosquatting |
 | **Security** | HLM-SEC-001..015 | Path traversal, symlinked Chart.lock, valueFiles traversal, SA token automount |
 

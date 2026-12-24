@@ -6,7 +6,7 @@
 
 Static security analysis for Helm chart supply chain integrity.
 
-helm-guard uses a three-tier parser (structured YAML, text regex, rendered output) to analyze Helm charts without requiring the helm CLI. It runs 51 checks covering dependency pinning, template injection, values trust, OLM security, and CVE-based risks that rendered-manifest scanners like Checkov and Trivy miss entirely.
+helm-guard uses structured YAML and static template analysis to check dependency pinning, template injection, values trust, OLM security, and CVE-based risks.
 
 **[Documentation](https://ugiordan.github.io/helm-guard/)** | **[Detection Rules Reference](https://ugiordan.github.io/helm-guard/reference/rules/)**
 
@@ -63,16 +63,16 @@ Summary: 1 HIGH, 1 MEDIUM, 1 LOW
 
 ## What It Detects
 
-51 checks across 9 categories:
+50 registered rules across 9 categories:
 
-- **Injection** (9): tpl function (CRITICAL), lookup, env/expandenv, getHostByName, shell injection, .Files.Get, hardcoded registries, filesystem-probing sprig functions. All backed by real CVEs.
+- **Injection** (9): untrusted `tpl` source (CRITICAL), lookup, env/expandenv, getHostByName, shell injection, .Files.Get, hardcoded registries, filesystem-probing sprig functions. Includes CVE-backed checks (CVE-2020-11013, CVE-2023-25165).
 - **Pinning** (6): SemVer ranges in Chart.yaml, missing Chart.lock, mutable image tags, OLM channels, SemVer compliance, mutable image tags in values
 - **Trust** (7): missing schema, secrets in values, untrusted repos, hostNetwork/hostPID, HTTP URLs, permissive NetworkPolicy, global overrides
 - **Security** (15): path traversal in chart name (CVE-2024-25620), symlinked Chart.lock (CVE-2025-53547), valueFiles traversal (CVE-2022-24348), plugin path traversal (CVE-2026-35204), SA automount, missing .helmignore, wildcard RBAC, hostPath volumes, dangerous capabilities, runAsNonRoot, resource limits, schema $ref (CVE-2025-55199), ArgoCD HTTP, chart complexity, default scaffolding name collision
 - **OLM** (4): auto-approval without pin, community catalog, privileged namespace, unstable channel + auto-approval
 - **Hooks** (3): hook without securityContext, delete-policy evidence destruction, post-renderer scripts
 - **Dependencies** (4): subchart security overrides, version conflicts, typosquatting, alias hiding
-- **Namespace** (2): privileged namespace (render mode), release namespace without schema
+- **Namespace** (1): resources explicitly targeting privileged namespaces
 - **Provenance** (1): missing chart signature
 
 ## CVEs Covered
@@ -99,11 +99,10 @@ helm-guard is the only tool that performs chart-level supply chain analysis. Exi
 
 ## Key Features
 
-- **Three-tier parser**: structured YAML (Chart.yaml/values.yaml), text regex (templates), rendered output (opt-in via `--render`)
+- **Static analysis**: structured chart and values files, plus unrendered templates
 - **Auto-fix** (`--fix`): pins Chart.yaml dependencies, clears secret defaults in values.yaml
 - **Baseline management** (`--baseline`): suppress known findings with content fingerprinting
-- **No helm CLI dependency**: static mode works without helm installed
-- **Render safety interlock**: refuses `--render` if tpl injection is detected
+- **No Helm CLI dependency**: scans never execute chart templates
 - **SARIF output**: integrates with GitHub Code Scanning
 
 ## Output Formats

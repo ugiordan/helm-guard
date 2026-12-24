@@ -3,6 +3,8 @@
 import tempfile
 from pathlib import Path
 
+import pytest
+
 from helm_guard.checks import run_checks
 from helm_guard.config import ScannerConfig
 from helm_guard.parser import ChartInfo, TemplateFile, parse_chart_dir
@@ -10,7 +12,7 @@ from helm_guard.parser import ChartInfo, TemplateFile, parse_chart_dir
 FIXTURES = Path(__file__).parent / "fixtures"
 
 
-def _run(fixture: str, **config_kwargs) -> list[dict]:
+def _run(fixture: str | Path, **config_kwargs) -> list[dict]:
     config = ScannerConfig(**config_kwargs)
     chart = parse_chart_dir(FIXTURES / fixture)
     return run_checks(chart, config)
@@ -18,6 +20,17 @@ def _run(fixture: str, **config_kwargs) -> list[dict]:
 
 def _rule_ids(findings: list[dict]) -> list[str]:
     return [f["rule_id"] for f in findings]
+
+
+def _write_olm_chart(
+    chart_dir: Path, template: str, values: str = "{}\n", *, name: str = "operator",
+) -> Path:
+    (chart_dir / "Chart.yaml").write_text(f"apiVersion: v2\nname: {name}\nversion: 1.0.0\n")
+    (chart_dir / "values.yaml").write_text(values)
+    template_path = chart_dir / "templates" / f"{name}.yaml"
+    template_path.parent.mkdir()
+    template_path.write_text(template)
+    return template_path
 
 
 # --- Hook checks ---
@@ -114,26 +127,328 @@ class TestOLMChecks:
         findings = _run("clean-chart")
         assert "HLM-OLM-002" not in _rule_ids(findings)
 
-    def test_olm_003_privileged_namespace(self):
+    def test_privileged_namespace_checks_ignore_unused_namespace_value(self):
+        """The Job templates do not use the fixture's operator.namespace value."""
         findings = _run("test-chart-phase2")
-        olm003 = [f for f in findings if f["rule_id"] == "HLM-OLM-003"]
-        assert len(olm003) >= 1
-        assert olm003[0]["severity"] == "MEDIUM"
-        assert "kube-system" in olm003[0]["message"]
+        assert not {"HLM-NS-001", "HLM-OLM-003"}.intersection(_rule_ids(findings))
 
     def test_olm_003_clean_chart(self):
         findings = _run("clean-chart")
         assert "HLM-OLM-003" not in _rule_ids(findings)
 
-    def test_olm_003_custom_privileged_list(self):
-        """Custom privileged_namespaces should be respected."""
-        findings = _run(
-            "test-chart-phase2",
-            privileged_namespaces=["custom-ns"],
+    def test_olm_003_finding_survives_unrelated_conditional_block(self, tmp_path):
+        """A field-level if must not hide the whole object from the scanner."""
+        _write_olm_chart(tmp_path, """apiVersion: operators.coreos.com/v1alpha1
+kind: Subscription
+metadata:
+  name: operator
+  namespace: openshift-operators
+  {{- if .Values.labels }}
+  labels:
+    tier: operator
+  {{- end }}
+""", "labels: true\n")
+        assert [
+            (f["rule_id"], f["kind"], f["namespace"], f["line_start"], f["severity"])
+            for f in self._namespace_findings(tmp_path)
+        ] == [("HLM-OLM-003", "Subscription", "openshift-operators", 5, "HIGH")]
+
+    def test_optional_namespace_from_values_is_resolved_inside_conditional(self, tmp_path):
+        _write_olm_chart(tmp_path, """apiVersion: v1
+kind: ConfigMap
+metadata:
+  name: cfg
+  {{- if .Values.ns }}
+  namespace: {{ .Values.ns }}
+  {{- end }}
+""", "ns: kube-system\n")
+        assert [
+            (f["rule_id"], f["kind"], f["namespace"], f["line_start"], f["severity"])
+            for f in self._namespace_findings(tmp_path)
+        ] == [("HLM-NS-001", "ConfigMap", "kube-system", 6, "LOW")]
+
+    @pytest.mark.parametrize("block", [
+        "{{- range .Values.targets }}",
+        "{{- with .Values.config }}",
+    ], ids=["range", "with"])
+    def test_loop_block_resource_is_checked(self, tmp_path, block):
+        values = "targets: [{name: a}]\nconfig: {name: a}\n"
+        _write_olm_chart(tmp_path, f"""{block}
+apiVersion: v1
+kind: ConfigMap
+metadata:
+  name: {{ .name }}
+  namespace: kube-system
+{{{{- end }}}}
+""", values)
+        assert [
+            (f["rule_id"], f["kind"], f["namespace"], f["line_start"], f["severity"])
+            for f in self._namespace_findings(tmp_path)
+        ] == [("HLM-NS-001", "ConfigMap", "kube-system", 6, "LOW")]
+
+    def test_else_if_chain_label_variants_report_shared_namespace(self, tmp_path):
+        _write_olm_chart(tmp_path, """apiVersion: v1
+kind: ConfigMap
+metadata:
+  name: cfg
+  namespace: kube-system
+  {{- if .Values.a }}
+  labels:
+    tier: a
+  {{- else if .Values.b }}
+  labels:
+    tier: b
+  {{- end }}
+""", "a: false\nb: true\n")
+        assert [
+            (f["rule_id"], f["kind"], f["namespace"], f["line_start"], f["severity"])
+            for f in self._namespace_findings(tmp_path)
+        ] == [("HLM-NS-001", "ConfigMap", "kube-system", 5, "LOW")]
+
+    @staticmethod
+    def _namespace_findings(chart_dir: Path, **config_kwargs) -> list[dict]:
+        findings = [
+            f for f in _run(chart_dir, **config_kwargs)
+            if f["rule_id"] in {"HLM-NS-001", "HLM-OLM-003"}
+        ]
+        return sorted(findings, key=lambda f: f["line_start"])
+
+    def test_namespace_checks_use_separate_rules_for_olm_install_objects(self, tmp_path):
+        _write_olm_chart(tmp_path, """apiVersion: rbac.authorization.k8s.io/v1
+kind: RoleBinding
+metadata: {name: auth-reader, namespace: kube-system}
+---
+apiVersion: operators.coreos.com/v1alpha1
+kind: Subscription
+metadata: {name: operator, namespace: kube-system}
+""", "webhook:\n  namespace: kube-system\n")
+        findings = self._namespace_findings(tmp_path)
+        assert [
+            (f["rule_id"], f["kind"], f["namespace"], f["line_start"], f["severity"])
+            for f in findings
+        ] == [
+            ("HLM-NS-001", "RoleBinding", "kube-system", 3, "LOW"),
+            ("HLM-OLM-003", "Subscription", "kube-system", 7, "HIGH"),
+        ]
+        assert self._namespace_findings(tmp_path, privileged_namespaces=["operator-ns"]) == []
+
+    @pytest.mark.parametrize(("chart_name", "api_version", "kind", "expected_kind"), [
+        ("catalog-installer", '{{ "operators.coreos.com/v1alpha1" }}', '{{ "Subscription" }}', "Subscription"),
+        ("operator-bundle", "{{ .Values.resource.apiVersion | quote }}",
+         "{{ quote .Values.resource.kind }}", "ClusterServiceVersion"),
+    ])
+    def test_olm_003_resolves_literal_and_values_based_identity(
+        self, tmp_path, chart_name, api_version, kind, expected_kind,
+    ):
+        filename = _write_olm_chart(tmp_path, f"""{{{{- if .Values.enabled }}}}
+apiVersion: {api_version}
+kind: {kind}
+metadata:
+  name: {{{{ include "operator.fullname" . }}}}
+  namespace: {{{{ .Values.resource.namespace }}}}
+{{{{- end }}}}
+""", """enabled: true
+resource:
+  apiVersion: operators.coreos.com/v1alpha1
+  kind: ClusterServiceVersion
+  namespace: restricted
+""", name=chart_name)
+        findings = self._namespace_findings(tmp_path, privileged_namespaces=["restricted"])
+        assert [
+            (f["rule_id"], f["severity"], f["kind"], f["namespace"], f["file"], f["line_start"])
+            for f in findings
+        ] == [
+            ("HLM-OLM-003", "HIGH", expected_kind, "restricted", str(filename), 6),
+        ]
+
+    @pytest.mark.parametrize(("api_version", "kind", "identity_resolved"), [
+        ('"operators.coreos.com/{{ include "dynamic.version" . }}"', "Subscription", False),
+        ("operators.coreos.com/v1alpha1", '{{ include "dynamic.kind" . }}', False),
+        ('{{ "example.org/v1" }}', "Subscription", True),
+        ("operators.coreos.com/v1alpha1", "{{ .Values.resource.kind }}", False),
+    ])
+    def test_namespace_check_reports_known_placement_with_templated_identity(
+        self, tmp_path, api_version, kind, identity_resolved,
+    ):
+        _write_olm_chart(tmp_path, f"""apiVersion: {api_version}
+kind: {kind}
+metadata: {{name: sample, namespace: kube-system}}
+""")
+        findings = self._namespace_findings(tmp_path)
+        assert len(findings) == 1
+        finding = findings[0]
+        assert (finding["rule_id"], finding["severity"], finding["line_start"]) == ("HLM-NS-001", "LOW", 3)
+        assert finding["identity_resolved"] is identity_resolved
+
+    @pytest.mark.parametrize("alternative_kind", ["CatalogSource", "Subscription"])
+    def test_namespace_checks_report_shared_placement_once_and_check_next_document(
+        self, tmp_path, alternative_kind,
+    ):
+        _write_olm_chart(tmp_path, """{{ if .Values.legacy }}
+apiVersion: operators.coreos.com/v1alpha1
+kind: """ + alternative_kind + """
+{{ else }}
+apiVersion: example.org/v1
+kind: Subscription
+{{ end }}
+metadata: {name: ambiguous, namespace: kube-system}
+---
+apiVersion: operators.coreos.com/v1alpha1
+kind: ClusterServiceVersion
+metadata: {name: verified, namespace: kube-system}
+""")
+        findings = self._namespace_findings(tmp_path)
+        assert [(f["rule_id"], f["resource_name"], f["line_start"]) for f in findings] == [
+            ("HLM-NS-001", "ambiguous", 8),
+            ("HLM-OLM-003", "verified", 12),
+        ]
+
+    @pytest.mark.parametrize(("namespace", "expected"), [
+        ("{{ .Values.targetNamespace }}", []),
+        ("{{ .Values.targetNamespace | quote }}", ["null"]),
+    ])
+    def test_olm_003_respects_yaml_quoting_for_known_template_values(self, tmp_path, namespace, expected):
+        _write_olm_chart(tmp_path, f"""apiVersion: operators.coreos.com/v1alpha1
+kind: Subscription
+metadata:
+  name: sample
+  namespace: {namespace}
+""", 'targetNamespace: "null"\n')
+        findings = self._namespace_findings(tmp_path, privileged_namespaces=["null"])
+        assert [f["namespace"] for f in findings] == expected
+
+    def test_olm_003_resolves_subscription_through_dict_include(self, tmp_path):
+        operator_yaml = """{{- $dep := .Values.dependencies.agent -}}
+{{ include "chart.subscription" (dict
+  "name" $dep.olm.name
+  "namespace" $dep.olm.namespace
+  "root" $
+) }}
+"""
+        host = _write_olm_chart(tmp_path, operator_yaml, """dependencies:
+  agent:
+    olm:
+      name: agent-operator
+      namespace: openshift-operators
+""")
+        lib = tmp_path / "templates" / "_lib.tpl"
+        lib.write_text(
+            '{{- define "chart.subscription" -}}\napiVersion: operators.coreos.com/v1alpha1\n'
+            'kind: Subscription\nmetadata:\n  name: {{ .name }}\n  namespace: {{ .namespace }}\n'
+            "{{- end -}}\n"
         )
-        olm003 = [f for f in findings if f["rule_id"] == "HLM-OLM-003"]
-        # kube-system is not in custom list, so should not be flagged
-        assert not any("kube-system" in f["message"] for f in olm003)
+        findings = self._namespace_findings(tmp_path)
+        assert [
+            (f["rule_id"], f["severity"], f["kind"], f["namespace"], f["resource_name"],
+             f["identity_resolved"], f["template"])
+            for f in findings
+        ] == [
+            ("HLM-OLM-003", "HIGH", "Subscription", "openshift-operators", "agent-operator",
+             True, str(lib)),
+        ]
+        assert findings[0]["file"] == str(host)
+        assert findings[0]["line_start"] == 2
+
+    def test_ns_001_resolves_include(self, tmp_path):
+        host = _write_olm_chart(tmp_path, (
+            '{{ include "lib.configmap" (dict "name" .Values.app.name '
+            '"namespace" .Values.app.namespace) }}\n'
+        ), "app:\n  name: cm\n  namespace: default\n")
+        (tmp_path / "templates" / "_lib.tpl").write_text(
+            '{{- define "lib.configmap" -}}\napiVersion: v1\nkind: ConfigMap\nmetadata:\n'
+            '  name: {{ .name }}\n  namespace: {{ .namespace }}\n{{- end -}}\n'
+        )
+        findings = self._namespace_findings(tmp_path)
+        assert [
+            (f["rule_id"], f["severity"], f["kind"], f["namespace"], f["line_start"])
+            for f in findings
+        ] == [("HLM-NS-001", "LOW", "ConfigMap", "default", 1)]
+        assert findings[0]["file"] == str(host)
+
+    def test_include_under_unknown_host_conditional_still_expands(self, tmp_path):
+        _write_olm_chart(tmp_path, (
+            '{{- if .Values.missing }}\n'
+            '{{ include "chart.subscription" (dict "name" "op" '
+            '"namespace" "openshift-operators") }}\n'
+            "{{- end }}\n"
+        ))
+        (tmp_path / "templates" / "_lib.tpl").write_text(
+            '{{- define "chart.subscription" -}}\napiVersion: operators.coreos.com/v1alpha1\n'
+            'kind: Subscription\nmetadata:\n  name: {{ .name }}\n  namespace: {{ .namespace }}\n'
+            "{{- end -}}\n"
+        )
+        assert [
+            (f["rule_id"], f["severity"], f["namespace"], f["line_start"])
+            for f in self._namespace_findings(tmp_path)
+        ] == [("HLM-OLM-003", "HIGH", "openshift-operators", 2)]
+
+    def test_unresolvable_binding_skips_expansion(self, tmp_path):
+        _write_olm_chart(tmp_path, (
+            '{{- $dep := .Values.dependencies.agent -}}\n'
+            '{{ include "chart.subscription" (dict "name" $dep.olm.name '
+            '"namespace" $dep.olm.missing) }}\n'
+        ), "dependencies:\n  agent:\n    olm:\n      name: op\n      namespace: x\n")
+        (tmp_path / "templates" / "_lib.tpl").write_text(
+            '{{- define "chart.subscription" -}}\napiVersion: operators.coreos.com/v1alpha1\n'
+            'kind: Subscription\nmetadata:\n  name: {{ .name }}\n  namespace: {{ .namespace }}\n'
+            "{{- end -}}\n"
+        )
+        assert self._namespace_findings(tmp_path) == []
+
+    def test_marker_collision_in_projected_text(self, tmp_path):
+        _write_olm_chart(tmp_path, (
+            '{{ include "chart.subscription" (dict "name" .Values.name '
+            '"namespace" .Values.ns) }}\n'
+        ), "name: op\nns: openshift-operators\n")
+        (tmp_path / "templates" / "_lib.tpl").write_text(
+            '{{- define "chart.subscription" -}}\napiVersion: operators.coreos.com/v1alpha1\n'
+            'kind: Subscription\nmetadata:\n  name: {{ .name }}\n  namespace: {{ .namespace }}\n'
+            '  annotations:\n    note: helm-guard-unresolved\n{{- end -}}\n'
+        )
+        findings = self._namespace_findings(tmp_path)
+        assert [
+            (f["rule_id"], f["kind"], f["namespace"], f["resource_name"])
+            for f in findings
+        ] == [("HLM-OLM-003", "Subscription", "openshift-operators", "op")]
+
+    def test_expression_context_include_is_not_expanded(self, tmp_path):
+        """An include inside a printf renders into a string, not a resource."""
+        _write_olm_chart(tmp_path, (
+            '{{ printf "x-%s" (include "chart.subscription" (dict "name" "op" '
+            '"namespace" "openshift-operators")) }}\n'
+        ))
+        (tmp_path / "templates" / "_lib.tpl").write_text(
+            '{{- define "chart.subscription" -}}\napiVersion: operators.coreos.com/v1alpha1\n'
+            'kind: Subscription\nmetadata:\n  name: {{ .name }}\n  namespace: {{ .namespace }}\n'
+            "{{- end -}}\n"
+        )
+        assert self._namespace_findings(tmp_path) == []
+
+    def test_piped_host_include_is_not_expanded(self, tmp_path):
+        """A piped include reformats output; the object is not standalone."""
+        _write_olm_chart(tmp_path, (
+            '{{ include "chart.subscription" (dict "name" "op" '
+            '"namespace" "openshift-operators") | nindent 4 }}\n'
+        ))
+        (tmp_path / "templates" / "_lib.tpl").write_text(
+            '{{- define "chart.subscription" -}}\napiVersion: operators.coreos.com/v1alpha1\n'
+            'kind: Subscription\nmetadata:\n  name: {{ .name }}\n  namespace: {{ .namespace }}\n'
+            "{{- end -}}\n"
+        )
+        assert self._namespace_findings(tmp_path) == []
+
+    def test_origin_line_is_include_line(self, tmp_path):
+        host = _write_olm_chart(tmp_path, (
+            '{{ include "chart.subscription" (dict "name" "op" '
+            '"namespace" "openshift-operators") }}\n'
+        ))
+        (tmp_path / "templates" / "_lib.tpl").write_text(
+            '{{- define "chart.subscription" -}}\napiVersion: operators.coreos.com/v1alpha1\n'
+            'kind: Subscription\nmetadata:\n  name: {{ .name }}\n  namespace: {{ .namespace }}\n'
+            "{{- end -}}\n"
+        )
+        finding, = self._namespace_findings(tmp_path)
+        assert (finding["file"], finding["line_start"]) == (str(host), 1)
 
 
 # --- Provenance checks ---

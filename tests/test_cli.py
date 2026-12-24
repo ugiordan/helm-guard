@@ -257,7 +257,7 @@ def test_exclude_paths_relative_pattern():
 
     old_stdout = sys.stdout
     old_stderr = sys.stderr
-    sys.stdout = out_buf = io.StringIO()
+    sys.stdout = io.StringIO()
     sys.stderr = err_buf = io.StringIO()
     main([FIXTURES + "/test-chart", "--format", "json", "--exclude-paths", "templates/injection*"])
     sys.stdout = old_stdout

@@ -1,15 +1,15 @@
-"""Three-tier parser for Helm charts.
+"""Static parser for Helm charts.
 
 Tier 1: Structured YAML (Chart.yaml, values.yaml, Chart.lock, values.schema.json)
-Tier 2: Text/regex heuristics (template files read as raw text)
-Tier 3: Rendered output (opt-in via --render, not implemented in v1.0)
+Tier 2: Unrendered template files
 """
 
 from __future__ import annotations
 
+import fnmatch
 import json
 from dataclasses import dataclass
-from pathlib import Path
+from pathlib import Path, PurePosixPath
 from typing import Any
 
 from ruamel.yaml import YAML
@@ -66,20 +66,64 @@ def _load_json(path: Path) -> dict[str, Any] | None:
 def _find_template_files(chart_dir: Path) -> list[TemplateFile]:
     """Find and read all template files (Tier 2: raw text, no YAML parsing)."""
     templates_dir = chart_dir / "templates"
-    if not templates_dir.is_dir():
+    if templates_dir.is_symlink() or not templates_dir.is_dir():
         return []
 
     result = []
-    for ext in ("*.yaml", "*.yml", "*.tpl"):
-        for p in sorted(templates_dir.rglob(ext)):
-            if p.is_symlink():
-                continue
-            try:
-                content = p.read_text(encoding="utf-8", errors="replace")
-                result.append(TemplateFile(path=str(p), content=content))
-            except Exception:
-                continue
+    for path in sorted(templates_dir.rglob("*")):
+        if path.is_symlink() or not path.is_file():
+            continue
+        try:
+            content = path.read_text(encoding="utf-8", errors="replace")
+            result.append(TemplateFile(path=str(path), content=content))
+        except OSError:
+            continue
     return result
+
+
+def read_bundled_file(chart_dir: str, name: str) -> TemplateFile | None:
+    """Read a literal file from the chart, declining uncertain package membership."""
+    relative = PurePosixPath(name)
+    if (relative.is_absolute() or not relative.parts or relative.as_posix() != name
+            or ".." in relative.parts or relative.parts[0] in {"templates", "charts"}
+            or name in {"Chart.yaml", "Chart.lock", "values.yaml", "values.schema.json"}):
+        return None
+    root = Path(chart_dir)
+    paths = [root.joinpath(*relative.parts[:end]) for end in range(1, len(relative.parts) + 1)]
+    ignore_file = root / ".helmignore"
+    try:
+        if any(path.is_symlink() for path in paths) or not paths[-1].is_file():
+            return None
+        if ignore_file.is_symlink():
+            return None
+        if ignore_file.is_file():
+            for line in ignore_file.read_text(encoding="utf-8-sig").splitlines():
+                pattern = line.strip()
+                if not pattern or pattern.startswith("#"):
+                    continue
+                # Decline rules whose matching differs from simple filepath globs.
+                if pattern.startswith("!") or any(char in pattern for char in ("**", "\\", "[")):
+                    return None
+                directory_only = pattern.endswith("/")
+                rooted = pattern.startswith("/")
+                pattern = pattern.strip("/")
+                for path in paths[:-1] if directory_only else paths:
+                    if rooted or "/" in pattern:
+                        segments = path.relative_to(root).parts
+                        patterns = pattern.split("/")
+                        matches = len(segments) == len(patterns) and all(
+                            fnmatch.fnmatchcase(segment, glob)
+                            for segment, glob in zip(segments, patterns)
+                        )
+                    else:
+                        matches = fnmatch.fnmatchcase(path.name, pattern)
+                    if matches:
+                        return None
+        if paths[-1].stat().st_size > 1024 * 1024:
+            return None
+        return TemplateFile(str(paths[-1]), paths[-1].read_text(encoding="utf-8"))
+    except (OSError, UnicodeError, ValueError):
+        return None
 
 
 def parse_chart_dir(path: str | Path) -> ChartInfo:

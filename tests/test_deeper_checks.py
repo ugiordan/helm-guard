@@ -154,6 +154,23 @@ class TestTrustDeep:
         deep_checks = [f for f in findings if f["rule_id"] in ("HLM-TRUST-004", "HLM-TRUST-005", "HLM-TRUST-006")]
         assert len(deep_checks) == 0
 
+    def test_permissive_networkpolicy_flagged(self):
+        np = (
+            "apiVersion: networking.k8s.io/v1\n"
+            "kind: NetworkPolicy\n"
+            "metadata:\n"
+            "  name: allow-all\n"
+            "spec: {}\n"
+        )
+        chart = ChartInfo(
+            chart_yaml={"apiVersion": "v2", "name": "t", "version": "1.0.0"},
+            values_yaml={}, values_schema=None, chart_lock=None,
+            template_files=[TemplateFile(path="templates/np.yaml", content=np)],
+            has_prov=False, chart_dir="/tmp/test",
+        )
+        findings = run_checks(chart, ScannerConfig())
+        assert any(f["rule_id"] == "HLM-TRUST-006" for f in findings)
+
 
 class TestOLMDeep:
     def test_unstable_channel_auto_approval(self):
@@ -165,3 +182,14 @@ class TestPinDeep:
     def test_clean_chart_semver_ok(self):
         findings = _run("clean-chart")
         assert "HLM-PIN-005" not in _rule_ids(findings)
+
+    def test_non_semver_version_flagged(self):
+        chart = ChartInfo(
+            chart_yaml={"apiVersion": "v2", "name": "t", "version": "1.0"},
+            values_yaml={}, values_schema=None, chart_lock=None,
+            template_files=[], has_prov=False, chart_dir="/tmp/test",
+        )
+        findings = run_checks(chart, ScannerConfig())
+        pin005 = [f for f in findings if f["rule_id"] == "HLM-PIN-005"]
+        assert len(pin005) == 1
+        assert "does not follow SemVer" in pin005[0]["message"]
