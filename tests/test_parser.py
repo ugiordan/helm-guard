@@ -4,9 +4,21 @@ import os
 import tempfile
 from pathlib import Path
 
-from helm_guard.parser import parse_chart_dir
+from helm_guard.parser import parse_chart_dir, read_bundled_file
 
 FIXTURES = Path(__file__).parent / "fixtures"
+
+
+class TestReadBundledFile:
+    def test_rejects_windows_native_paths(self):
+        """Windows drive/backslash names escape the chart root on Windows."""
+        with tempfile.TemporaryDirectory() as td:
+            (Path(td) / "files").mkdir()
+            (Path(td) / "files" / "script.tpl").write_text("ok")
+            assert read_bundled_file(td, "files/script.tpl").content == "ok"
+            assert read_bundled_file(td, "C:\\outside\\payload.tpl") is None
+            assert read_bundled_file(td, "files\\..\\script.tpl") is None
+            assert read_bundled_file(td, "C:payload.tpl") is None
 
 
 class TestParser:

@@ -79,8 +79,12 @@ def _split_image(data: dict, path: str, image_context: bool) -> tuple[_Image | N
         tag_field = "version" if "version" in parts and "tag" not in data else "tag"
         tag = data.get(tag_field)
         if ":" not in base.rsplit("/", 1)[-1]:
-            if not isinstance(tag, str):
-                return None, parts  # The chart may supply a tag or digest at render time.
+            # Numeric tags (tag: 14) load as numbers; normalize to strings so
+            # the reference stays scannable. Anything else non-string may be
+            # supplied at render time.
+            if isinstance(tag, bool) or not isinstance(tag, (str, int, float)):
+                return None, parts
+            tag = str(tag)
             field = tag_field
             if tag.strip():
                 repository = f"{repository}:{tag.strip()}"

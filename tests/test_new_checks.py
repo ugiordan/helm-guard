@@ -527,6 +527,16 @@ class TestPIN006:
             for f in findings
         ] == [("HLM-PIN-006", "HIGH", "image.tag", 3, "")]
 
+    def test_numeric_tag_is_normalized(self):
+        """YAML users write unquoted numeric tags; the image must stay scannable."""
+        from helm_guard.checks.pinning import check_mutable_image_tag
+        from ruamel.yaml import YAML
+        import io
+        values = YAML(typ="rt").load(io.StringIO("image:\n  repository: nginx\n  tag: 14\n"))
+        chart = _make_chart(values=values)
+        findings = _run_check(check_mutable_image_tag, chart)
+        assert [f["image"] for f in findings if f["rule_id"] == "HLM-PIN-003"] == ["nginx:14"]
+
     def test_negative_semver_tag(self):
         from helm_guard.checks.pinning import check_pin_006
         from ruamel.yaml import YAML

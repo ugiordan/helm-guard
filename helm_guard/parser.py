@@ -8,6 +8,7 @@ from __future__ import annotations
 
 import fnmatch
 import json
+import re
 from dataclasses import dataclass
 from pathlib import Path, PurePosixPath
 from typing import Any
@@ -83,6 +84,11 @@ def _find_template_files(chart_dir: Path) -> list[TemplateFile]:
 
 def read_bundled_file(chart_dir: str, name: str) -> TemplateFile | None:
     """Read a literal file from the chart, declining uncertain package membership."""
+    # Native Windows paths (drive letters, backslashes) escape the chart root
+    # when joined by the host Path, even though PurePosixPath treats them as
+    # ordinary relative names (CWE-22).
+    if "\\" in name or re.match(r"^[A-Za-z]:", name):
+        return None
     relative = PurePosixPath(name)
     if (relative.is_absolute() or not relative.parts or relative.as_posix() != name
             or ".." in relative.parts or relative.parts[0] in {"templates", "charts"}
