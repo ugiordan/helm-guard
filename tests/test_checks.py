@@ -3,13 +3,13 @@
 import tempfile
 from pathlib import Path
 
+import pytest
+
 from helm_guard.checks import run_checks
 from helm_guard.checks._common import get_all_checks
 from helm_guard.config import ScannerConfig, load_config
 from helm_guard.parser import parse_chart_dir, ChartInfo, TemplateFile
-from helm_guard.checks.injection import _TPL_RE
 from helm_guard.checks.trust import _is_secret_key_match
-from helm_guard.checks.pinning import _is_image_key
 
 FIXTURES = Path(__file__).parent / "fixtures"
 
@@ -52,10 +52,12 @@ class TestPinning:
     def test_pin_003_mutable_image_tag(self):
         findings = _run("test-chart")
         assert "HLM-PIN-003" in _rule_ids(findings)
-        img_findings = [f for f in findings if f["rule_id"] == "HLM-PIN-003"]
-        # Should find: image.repository, image.tag, sidecar.image,
-        # anotherService.image.repository, anotherService.image.tag
-        assert len(img_findings) >= 3
+        img_findings = [f for f in findings if f["rule_id"] in {"HLM-PIN-003", "HLM-PIN-006"}]
+        assert {(f["rule_id"], f["path"]) for f in img_findings} == {
+            ("HLM-PIN-006", "image.tag"),
+            ("HLM-PIN-003", "sidecar.image"),
+            ("HLM-PIN-003", "anotherService.image.tag"),
+        }
 
     def test_pin_003_pinned_image_clean(self):
         findings = _run("clean-chart")
@@ -185,114 +187,39 @@ class TestConfig:
             assert len(cfg.trusted_chart_repos) > 0
 
 
-class TestINJ001Regex:
-    """Verify the tpl regex only matches inside Go template delimiters."""
-
-    def test_matches_standard_tpl(self):
-        assert _TPL_RE.search("{{ tpl .Values.extraConfig . }}")
-
-    def test_matches_tpl_with_whitespace_control(self):
-        assert _TPL_RE.search("{{- tpl .Values.x . -}}")
-
-    def test_matches_tpl_no_space(self):
-        assert _TPL_RE.search("{{tpl .Values.x .}}")
-
-    def test_no_match_outside_delimiters(self):
-        assert not _TPL_RE.search("# This is a .tpl helper template")
-
-    def test_no_match_resource_name_tpl(self):
-        assert not _TPL_RE.search("name: my-tpl-config")
-
-    def test_no_match_template_function(self):
-        assert not _TPL_RE.search('{{ template "foo" . }}')
-
-    def test_no_match_go_template_comment(self):
-        assert not _TPL_RE.search("{{/* Use tpl if you need */}}")
-
-
-class TestINJ002QuotePipe:
-    """Verify chained pipe filters with quote are not flagged."""
-
-    def test_chained_default_then_quote_not_flagged(self):
+class TestINJ002ShellSource:
+    @staticmethod
+    def _findings(template: str) -> list[dict]:
         chart = ChartInfo(
             chart_yaml={},
             values_yaml={},
             values_schema=None,
             chart_lock=None,
-            template_files=[
-                TemplateFile(
-                    path="templates/test.yaml",
-                    content=(
-                        "command:\n"
-                        "  - sh\n"
-                        "  - -c\n"
-                        '  - echo {{ .Values.config | default "" | quote }}\n'
-                    ),
-                ),
-            ],
+            template_files=[TemplateFile(path="templates/test.yaml", content=template)],
             has_prov=False,
             chart_dir="/tmp/test",
         )
-        config = ScannerConfig()
-        findings = run_checks(chart, config)
-        inj002 = [f for f in findings if f["rule_id"] == "HLM-INJ-002"]
-        assert len(inj002) == 0, "Chained quote should suppress INJ-002"
+        return [f for f in run_checks(chart, ScannerConfig()) if f["rule_id"] == "HLM-INJ-002"]
 
+    @pytest.mark.parametrize(("shell", "expression"), [
+        ("sh", ".Values.config"),
+        ("sh", '.Values.config | default "" | quote'),
+        ("/bin/bash", ".Values.config | quote"),
+    ], ids=["direct", "default-and-quote", "quote"])
+    def test_values_interpolated_into_shell_command(self, shell, expression):
+        """Sprig quote doesn't prevent shell expansion inside the command string."""
+        findings = self._findings(f"command:\n  - {shell}\n  - -c\n  - echo {{{{ {expression} }}}}\n")
+        assert [(f["line_start"], f["severity"]) for f in findings] == [(4, "HIGH")]
 
-class TestINJ002MultilineList:
-    """INJ-002 should detect .Values in YAML list shell patterns without block scalar."""
-
-    def test_multiline_list_no_block_scalar(self):
-        """Bare list items after '- -c' (no '|') should still be in shell context."""
-        chart = ChartInfo(
-            chart_yaml={},
-            values_yaml={},
-            values_schema=None,
-            chart_lock=None,
-            template_files=[
-                TemplateFile(
-                    path="templates/test.yaml",
-                    content=(
-                        "command:\n"
-                        "  - sh\n"
-                        "  - -c\n"
-                        "  - echo {{ .Values.config }}\n"
-                    ),
-                ),
-            ],
-            has_prov=False,
-            chart_dir="/tmp/test",
-        )
-        config = ScannerConfig()
-        findings = run_checks(chart, config)
-        inj002 = [f for f in findings if f["rule_id"] == "HLM-INJ-002"]
-        assert len(inj002) == 1, "Bare list shell pattern should be detected"
-
-    def test_multiline_list_with_quote_suppressed(self):
-        """Same pattern but with quote pipe should not be flagged."""
-        chart = ChartInfo(
-            chart_yaml={},
-            values_yaml={},
-            values_schema=None,
-            chart_lock=None,
-            template_files=[
-                TemplateFile(
-                    path="templates/test.yaml",
-                    content=(
-                        "command:\n"
-                        "  - /bin/bash\n"
-                        "  - -c\n"
-                        "  - echo {{ .Values.config | quote }}\n"
-                    ),
-                ),
-            ],
-            has_prov=False,
-            chart_dir="/tmp/test",
-        )
-        config = ScannerConfig()
-        findings = run_checks(chart, config)
-        inj002 = [f for f in findings if f["rule_id"] == "HLM-INJ-002"]
-        assert len(inj002) == 0, "Quoted value should suppress INJ-002"
+    def test_environment_value_is_not_interpolated_into_shell_source(self):
+        template = """command: [sh, -c]
+args:
+  - 'printf "%s\\n" "$APP_CONFIG"'
+env:
+  - name: APP_CONFIG
+    value: {{ .Values.config | quote }}
+"""
+        assert self._findings(template) == []
 
 
 # --- D-01: Recursive subchart walk ---
@@ -364,27 +291,6 @@ class TestRecursiveSubchartWalk:
 
 class TestExpandedImageKeys:
     """D-03: PIN-003 should match containerImage, sidecarImage, initImage, image.name."""
-
-    def test_is_image_key_exact_matches(self):
-        assert _is_image_key("image", "")
-        assert _is_image_key("tag", "")
-        assert _is_image_key("repository", "")
-
-    def test_is_image_key_compound_names(self):
-        assert _is_image_key("containerImage", "")
-        assert _is_image_key("sidecarImage", "")
-        assert _is_image_key("initImage", "")
-        assert _is_image_key("imageOverride", "")
-        assert _is_image_key("imageRegistry", "")
-
-    def test_is_image_key_name_under_image_parent(self):
-        assert _is_image_key("name", "image")
-        assert _is_image_key("name", "sidecarImage")
-
-    def test_is_image_key_non_image_keys(self):
-        assert not _is_image_key("name", "auth")
-        assert not _is_image_key("replicas", "")
-        assert not _is_image_key("version", "")
 
     def test_container_image_key_flagged(self):
         with tempfile.TemporaryDirectory() as td:

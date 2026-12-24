@@ -1,8 +1,8 @@
 # Architecture Overview
 
-## Three-tier parser design
+## Static parser design
 
-Helm templates contain Go template directives (`{{ }}`, `{{- with }}`, `toYaml | nindent`) that make them invalid YAML. helm-guard uses a three-tier parser to handle this:
+Helm templates can contain Go template directives (`{{ }}`, `{{- with }}`, `toYaml | nindent`) that prevent ordinary YAML parsing. helm-guard analyzes structured chart files and template source separately.
 
 ### Tier 1: Structured YAML
 
@@ -11,29 +11,19 @@ Helm templates contain Go template directives (`{{ }}`, `{{- with }}`, `toYaml |
 - **Reliability**: High, no false negatives
 - **Checks**: PIN-001..006, TRUST-001..005, TRUST-007, OLM-001..004, PROV-001, SEC-001..002, SEC-004, SEC-006, SEC-012, SEC-014, DEP-001..004
 
-### Tier 2: Text/regex heuristics
+### Tier 2: Template source
 
-- **Files**: templates/*.yaml, templates/*.tpl
-- **Parser**: Line-by-line text scanning with regex
+- **Files**: `templates/` (all files, including `.tpl`)
+- **Parser**: Static inspection of template actions, text patterns, and parseable YAML documents; a define-body registry resolves `include` call-site bindings without rendering
 - **Reliability**: May miss complex patterns (documented FN rate)
-- **Checks**: INJ-001..009, HOOK-001..003, TRUST-006, SEC-003, SEC-005, SEC-007..011, SEC-013..015, NS-002
+- **Checks**: INJ-001..009, HOOK-001..003, TRUST-006, NS-001, OLM-003, SEC-003, SEC-005, SEC-007..011, SEC-013..015
 - **Limitation**: Cannot determine resolved values (e.g., whether `securityContext.runAsNonRoot` is true after `toYaml`)
-
-### Tier 3: Rendered output
-
-- **Files**: Output of `helm template`
-- **Parser**: Standard YAML parsing of rendered K8s manifests
-- **Checks**: NS-001
-- **Availability**: Opt-in via `--render` flag
-- **Risk**: Go template functions execute during rendering, so untrusted charts could run arbitrary code
-
-Static mode (default) = Tier 1 + Tier 2. No external tool dependency.
 
 ## Project structure
 
 ```
 helm_guard/
-    parser.py           # Three-tier parser
+    parser.py           # Static chart parser
     checks/
         __init__.py     # importlib auto-discovery, run_checks
         _common.py      # @register_check, _finding, severity
@@ -44,7 +34,7 @@ helm_guard/
         olm.py          # HLM-OLM-001..004
         security.py     # HLM-SEC-001..015
         provenance.py   # HLM-PROV-001
-        namespace.py    # HLM-NS-001..002
+        namespace.py    # Static privileged namespace placement
         deps.py         # HLM-DEP-001..004
     config.py           # Trust lists, configurable thresholds
     formatter.py        # JSON, SARIF, text output

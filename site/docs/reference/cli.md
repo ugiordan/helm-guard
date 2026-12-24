@@ -35,7 +35,7 @@ helm-guard TARGET [OPTIONS]
 |------|---------|
 | 0 | No findings (or `--exit-zero` used, or no findings above `--fail-on` threshold) |
 | 1 | Findings at or above `--fail-on` threshold |
-| 2 | Error (bad path, missing Chart.yaml) |
+| 2 | Invalid arguments or chart path |
 
 ## Examples
 

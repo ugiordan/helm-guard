@@ -55,7 +55,7 @@ Minimum severity level to report. Options: `INFO`, `LOW`, `MEDIUM`, `HIGH`, `CRI
 
 ### privileged_namespaces
 
-List of namespaces considered privileged. Used by HLM-OLM-003 and HLM-NS-001.
+List of namespaces considered privileged. Used by `HLM-NS-001` and `HLM-OLM-003`.
 
 Default: `kube-system`, `kube-public`, `default`, `openshift-operators`.
 

@@ -2,76 +2,67 @@
 
 from __future__ import annotations
 
-import os
-import re
-
 from helm_guard.checks._common import _finding, register_check
 from helm_guard.config import ScannerConfig
+from helm_guard.include_resolution import build_registry
+from helm_guard.manifests import manifests_from_yaml
 from helm_guard.parser import ChartInfo
 
-_RELEASE_NAMESPACE_RE = re.compile(r"\.Release\.Namespace")
+_OLM_API_GROUP = "operators.coreos.com"
+_OLM_INSTALL_KINDS = frozenset({"Subscription", "ClusterServiceVersion"})
 
 
-@register_check
-def check_privileged_namespace_render(chart: ChartInfo, config: ScannerConfig) -> list[dict]:
-    """HLM-NS-001: Resource in privileged namespace (render mode only)."""
-    # Render mode only. Requires rendered_manifests on ChartInfo (Tier 3).
-    # Currently a stub: skip if no rendered data is available.
-    rendered = getattr(chart, "rendered_manifests", None)
-    if not rendered:
-        return []
-
-    # Future: iterate rendered manifests and check metadata.namespace
-    # against config.privileged_namespaces
-    return []
-
-
-@register_check
-def check_release_namespace_no_schema(chart: ChartInfo, config: ScannerConfig) -> list[dict]:
-    """HLM-NS-002: Release namespace without schema restriction."""
+def namespace_placement_findings(chart: ChartInfo, config: ScannerConfig, *, olm: bool) -> list[dict]:
+    rule_id = "HLM-OLM-003" if olm else "HLM-NS-001"
+    severity = "HIGH" if olm else "LOW"
+    title = "Operator in privileged namespace" if olm else "Resource in privileged namespace"
+    remediation = (
+        "Use a dedicated namespace for operators." if olm
+        else "Use a dedicated namespace for the resource."
+    )
     findings = []
-
-    # Tier 2: check if any template uses .Release.Namespace
-    uses_release_ns = False
-    first_ref_file = ""
-    first_ref_line = 0
-    for tmpl in chart.template_files:
-        for lineno, line in enumerate(tmpl.content.splitlines(), start=1):
-            if _RELEASE_NAMESPACE_RE.search(line):
-                if not uses_release_ns:
-                    first_ref_file = tmpl.path
-                    first_ref_line = lineno
-                uses_release_ns = True
-                break
-        if uses_release_ns:
-            break
-
-    if not uses_release_ns:
-        return []
-
-    # Tier 1: check if values.schema.json has namespace constraints
-    schema = chart.values_schema
-    if schema is not None:
-        # Check if the schema defines any namespace-related property
-        props = schema.get("properties", {})
-        if isinstance(props, dict):
-            for key in props:
-                if "namespace" in key.lower():
-                    return []  # Schema constrains namespace, no finding
-
-    report_file = first_ref_file or os.path.join(chart.chart_dir, "values.yaml")
-    findings.append(_finding(
-        rule_id="HLM-NS-002",
-        severity="MEDIUM",
-        title="Release namespace without schema restriction",
-        chart_dir=chart.chart_dir,
-        file_path=report_file,
-        line=first_ref_line or 1,
-        message=(
-            "Templates use '.Release.Namespace' but values.schema.json does not "
-            "constrain namespace values. Users can deploy to any namespace."
-        ),
-        cwe="CWE-269",
-        remediation="Add namespace constraints in values.schema.json",
-    ))
+    registry = build_registry(chart.template_files)
+    for template in chart.template_files:
+        for manifest in manifests_from_yaml(
+            template.content, template.path, chart.values_yaml, registry,
+        ):
+            namespace = manifest.namespace
+            if namespace not in config.privileged_namespaces:
+                continue
+            is_olm = manifest.group == _OLM_API_GROUP and manifest.kind in _OLM_INSTALL_KINDS
+            if is_olm != olm:
+                continue
+            identity_resolved = bool(manifest.kind and manifest.api_version)
+            resource = manifest.kind or "Resource"
+            if manifest.name:
+                resource += f" '{manifest.name}'"
+            message = f"{resource} targets privileged namespace '{namespace}' in the chart."
+            if not identity_resolved:
+                message += " Resource kind or API version could not be resolved statically."
+            extra = {
+                "resource_name": manifest.name,
+                "kind": manifest.kind,
+                "namespace": namespace,
+                "identity_resolved": identity_resolved,
+            }
+            if manifest.origin_path is not None:
+                extra["template"] = manifest.path
+            findings.append(_finding(
+                rule_id=rule_id,
+                severity=severity,
+                title=title,
+                chart_dir=chart.chart_dir,
+                file_path=manifest.origin_path or manifest.path,
+                line=manifest.namespace_line,
+                message=message,
+                cwe="CWE-269",
+                remediation=remediation,
+                extra=extra,
+            ))
     return findings
+
+
+@register_check
+def check_privileged_namespace(chart: ChartInfo, config: ScannerConfig) -> list[dict]:
+    """HLM-NS-001: Resource in privileged namespace."""
+    return namespace_placement_findings(chart, config, olm=False)

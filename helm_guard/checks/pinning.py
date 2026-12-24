@@ -4,6 +4,8 @@ from __future__ import annotations
 
 import os
 import re
+from collections.abc import Iterator
+from dataclasses import dataclass
 from typing import Any
 
 from helm_guard.checks._common import _finding, register_check, yaml_key_line
@@ -17,50 +19,138 @@ _OLM_UNPINNED_CHANNEL_RE = re.compile(
 )
 
 
-def _is_image_key(key: str, parent_key: str = "") -> bool:
-    """Check whether *key* refers to an image-related field.
-
-    Matches:
-    - Exact: ``image``, ``tag``, ``repository``
-    - Compound: ``containerImage``, ``sidecarImage``, ``initImage``,
-      ``imageOverride``, ``imageRegistry`` (anything ending with "image"
-      or starting with "image" in camelCase)
-    - ``name`` when the parent key is ``image`` (e.g. ``image.name``)
-    """
-    lower = key.lower()
-    if lower in ("image", "tag", "repository"):
-        return True
-    if lower.endswith("image") or lower.startswith("image"):
-        return True
-    # image.name pattern: "name" under a parent whose key is/contains "image"
-    if lower == "name" and "image" in parent_key.lower():
-        return True
-    return False
+_COMPONENT = r"[a-z0-9]+(?:(?:[._]|__|-+)[a-z0-9]+)*"
+_IMAGE_REFERENCE = re.compile(
+    rf"(?:(?:[A-Za-z0-9.-]+|\[[0-9a-fA-F:]+\])(?::[0-9]+)?/)?"
+    rf"{_COMPONENT}(?:/{_COMPONENT})*(?::(?P<tag>[\w][\w.-]{{0,127}}))?",
+    re.ASCII,
+)
+_SHA256 = re.compile(r"sha256:[0-9a-f]{64}")
 
 
-def _walk_values_for_images(
-    data: Any,
-    path: str = "",
-    parent_key: str = "",
-) -> list[tuple[str, str, Any, int]]:
-    """Recursively walk values.yaml looking for image-related keys.
+@dataclass(frozen=True)
+class _Image:
+    reference: str
+    location: str
+    line: int
+    split: bool = False
 
-    Returns list of (dotpath, key, value, line_number) for keys that look
-    image-related.  Uses expanded heuristics to catch ``containerImage``,
-    ``sidecarImage``, ``initImage``, ``image.name``, etc.
-    """
-    results: list[tuple[str, str, Any, int]] = []
+
+def _image_field(key: str) -> bool:
+    key = key.lower().replace("_", "").replace("-", "")
+    return key.endswith("image") or key in {"imageoverride", "imageref"}
+
+
+def _split_image(data: dict, path: str, image_context: bool) -> tuple[_Image | None, set[str]]:
+    repository = data.get("repository")
+    parts = {"repository", "registry", "tag", "digest"}
+    if isinstance(repository, str) and isinstance(data.get("image"), str) and (
+        "version" in data or "tag" in data
+    ):
+        repository = f"{repository.rstrip('/')}/{data['image'].lstrip('/')}"
+        parts.update(("image", "version"))
+    elif image_context:
+        if "repository" not in data:
+            repository = data.get("name")
+            parts.add("name")
+    else:
+        return None, set()
+    if not isinstance(repository, str) or not repository.strip():
+        return None, parts
+
+    field = "repository" if "repository" in data else "name"
+    registry = data.get("registry")
+    first_segment, slash, _ = repository.partition("/")
+    if isinstance(registry, str) and registry and not (
+        slash and ("." in first_segment or ":" in first_segment or first_segment == "localhost")
+    ):
+        repository = f"{registry.rstrip('/')}/{repository}"
+    base, separator, _ = repository.partition("@")
+    if not separator:
+        digest = data.get("digest")
+        if isinstance(digest, str) and digest.strip():
+            digest = digest.strip()
+            if _SHA256.fullmatch(digest):
+                # Only the actual template can prove that a separate digest is used.
+                return None, parts
+            location = f"{path}.digest" if path else "digest"
+            return _Image(f"{repository.strip()}@{digest}", location,
+                          yaml_key_line(data, "digest"), split=True), parts
+        tag_field = "version" if "version" in parts and "tag" not in data else "tag"
+        tag = data.get(tag_field)
+        if ":" not in base.rsplit("/", 1)[-1]:
+            # Numeric tags (tag: 14) load as numbers; normalize to strings so
+            # the reference stays scannable. Anything else non-string may be
+            # supplied at render time.
+            if isinstance(tag, bool) or not isinstance(tag, (str, int, float)):
+                return None, parts
+            tag = str(tag)
+            field = tag_field
+            if tag.strip():
+                repository = f"{repository}:{tag.strip()}"
+    location = f"{path}.{field}" if path else field
+    return _Image(repository.strip(), location, yaml_key_line(data, field), split=True), parts
+
+
+def _iter_configured_images(
+    data: Any, path: str = "", image_context: bool = False, depth: int = 0,
+) -> Iterator[_Image]:
+    if depth >= 64:  # YAML aliases may be recursive.
+        return
     if isinstance(data, dict):
-        for key, val in data.items():
-            current_path = f"{path}.{key}" if path else key
-            if _is_image_key(key, parent_key) and isinstance(val, str):
-                line = yaml_key_line(data, key)
-                results.append((current_path, key, val, line))
-            results.extend(_walk_values_for_images(val, current_path, parent_key=key))
+        image, consumed = _split_image(data, path, image_context)
+        if image is not None:
+            yield image
+        for key, value in data.items():
+            if not isinstance(key, str) or key in consumed or key.lower().startswith("imagepull"):
+                continue
+            location = f"{path}.{key}" if path else key
+            is_image = _image_field(key)
+            if is_image and isinstance(value, str):
+                yield _Image(value.strip(), location, yaml_key_line(data, key))
+            elif isinstance(value, (dict, list)):
+                yield from _iter_configured_images(value, location, is_image, depth + 1)
     elif isinstance(data, list):
-        for i, item in enumerate(data):
-            results.extend(_walk_values_for_images(item, f"{path}[{i}]", parent_key=parent_key))
-    return results
+        for index, value in enumerate(data):
+            yield from _iter_configured_images(value, f"{path}[{index}]", image_context, depth + 1)
+
+
+def _image_findings(chart: ChartInfo, config: ScannerConfig, rule_id: str) -> list[dict]:
+    findings = []
+    values_path = os.path.join(chart.chart_dir, "values.yaml")
+    prefer_floating_rule = config.should_run_check("HLM-PIN-006")
+    for image in _iter_configured_images(chart.values_yaml):
+        base, separator, digest = image.reference.partition("@")
+        parsed = _IMAGE_REFERENCE.fullmatch(base)
+        if parsed is None or _SHA256.fullmatch(digest):
+            continue
+        floating = not separator and parsed["tag"] in (None, "latest")
+        use_floating_rule = image.split and floating and prefer_floating_rule
+        if (rule_id == "HLM-PIN-006") != use_floating_rule:
+            continue
+        title = "Floating image tag" if use_floating_rule else "Image without digest pin"
+        tag = parsed["tag"]
+        # Untagged split references without a digest come from explicit empty strings.
+        empty_tag = image.split and floating and tag is None
+        if empty_tag:
+            if use_floating_rule:
+                title = "Empty image tag"
+            message = (
+                f"Image tag at '{image.location}' is empty and no digest pin is configured. "
+                "If the template leaves the image untagged, it can use 'latest'."
+            )
+        else:
+            message = (
+                f"Image at '{image.location}' uses '{image.reference}' "
+                "without a valid SHA-256 digest."
+            )
+        findings.append(_finding(
+            rule_id, "HIGH" if use_floating_rule else "MEDIUM", title, chart.chart_dir,
+            values_path, image.line, message, cwe="CWE-829",
+            remediation="Pin the image to its manifest digest using @sha256:<digest>.",
+            extra={"path": image.location, "image": image.reference, "tag": "" if empty_tag else tag or "latest"},
+        ))
+    return findings
 
 
 def _walk_values_for_channels(
@@ -89,7 +179,7 @@ def _walk_values_for_channels(
 @register_check
 def check_dependency_semver_range(chart: ChartInfo, config: ScannerConfig) -> list[dict]:
     """HLM-PIN-001: Chart dependency with SemVer range."""
-    findings = []
+    findings: list[dict] = []
     deps = chart.chart_yaml.get("dependencies", [])
     if not isinstance(deps, list):
         return findings
@@ -142,31 +232,8 @@ def check_missing_chart_lock(chart: ChartInfo, config: ScannerConfig) -> list[di
 
 @register_check
 def check_mutable_image_tag(chart: ChartInfo, config: ScannerConfig) -> list[dict]:
-    """HLM-PIN-003: Mutable image tag in values.yaml."""
-    findings = []
-    values_path = os.path.join(chart.chart_dir, "values.yaml")
-
-    for dotpath, key, val, line in _walk_values_for_images(chart.values_yaml):
-        if not val or val.strip() == "":
-            continue
-        # Skip if the value contains a sha256 digest pin
-        if "@sha256:" in val:
-            continue
-        # Skip Go template expressions (these are placeholders, not actual values)
-        if "{{" in val:
-            continue
-        findings.append(_finding(
-            rule_id="HLM-PIN-003",
-            severity="MEDIUM",
-            title="Mutable image tag in values.yaml",
-            chart_dir=chart.chart_dir,
-            file_path=values_path,
-            line=line,
-            message=f"Image value at '{dotpath}' is '{val}' (no @sha256: digest). Pin to a digest.",
-            cwe="CWE-829",
-            remediation="Pin images to digest (e.g., image: registry.io/repo@sha256:abc123...)",
-        ))
-    return findings
+    """HLM-PIN-003: Image without digest pin."""
+    return _image_findings(chart, config, "HLM-PIN-003")
 
 
 @register_check
@@ -236,54 +303,5 @@ def check_pin_005(chart: ChartInfo, config: ScannerConfig) -> list[dict]:
 
 @register_check
 def check_pin_006(chart: ChartInfo, config: ScannerConfig) -> list[dict]:
-    """HLM-PIN-006: Mutable image tag in values defaults."""
-    findings = []
-    values_path = os.path.join(chart.chart_dir, "values.yaml")
-
-    def _walk(data: Any, path: str = "") -> None:
-        if not isinstance(data, dict):
-            return
-        for key, val in data.items():
-            current = f"{path}.{key}" if path else key
-            if isinstance(val, dict):
-                _walk(val, current)
-                continue
-            if not isinstance(val, str):
-                continue
-            # Only match keys named "tag" that sit next to a "repository" key
-            # at the same level (confirming this is an image config block).
-            if key != "tag":
-                continue
-            if "repository" not in data:
-                continue
-            tag_val = val.strip()
-            # Only flag "latest" or empty string.
-            # Semver-like tags (1.2.3, v1.0.0) are pinned enough.
-            if tag_val == "latest":
-                line = yaml_key_line(data, key)
-                findings.append(_finding(
-                    "HLM-PIN-006", "HIGH", "Mutable image tag 'latest' in values",
-                    chart.chart_dir, values_path, line,
-                    f"Image tag at '{current}' is set to 'latest'. "
-                    f"Mutable tags silently change the deployed image. "
-                    f"Use a digest or specific version tag.",
-                    cwe="CWE-829",
-                    remediation="Pin image to a specific tag or use @sha256: digest.",
-                    extra={"path": current, "tag": tag_val},
-                ))
-            elif tag_val == "":
-                line = yaml_key_line(data, key)
-                findings.append(_finding(
-                    "HLM-PIN-006", "HIGH", "Empty image tag in values",
-                    chart.chart_dir, values_path, line,
-                    f"Image tag at '{current}' is empty. "
-                    f"An empty tag defaults to 'latest' at runtime. "
-                    f"Use a digest or specific version tag.",
-                    cwe="CWE-829",
-                    remediation="Pin image to a specific tag or use @sha256: digest.",
-                    extra={"path": current, "tag": tag_val},
-                ))
-
-    if chart.values_yaml:
-        _walk(chart.values_yaml)
-    return findings
+    """HLM-PIN-006: Floating image tag."""
+    return _image_findings(chart, config, "HLM-PIN-006")

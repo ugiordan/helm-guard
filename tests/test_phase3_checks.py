@@ -24,50 +24,13 @@ def _rule_ids(findings: list[dict]) -> list[str]:
 
 
 class TestNamespaceChecks:
-    def test_ns_001_render_mode_stub(self):
-        """NS-001 should not fire without rendered data."""
+    def test_ns_001_does_not_guess_release_namespace(self):
         findings = _run("test-chart-phase3")
         assert "HLM-NS-001" not in _rule_ids(findings)
 
-    def test_ns_002_release_namespace_no_schema(self):
-        """NS-002 should fire when templates use .Release.Namespace without schema."""
+    def test_release_namespace_does_not_require_a_values_schema(self):
+        """Helm release metadata is outside the scope of values.schema.json."""
         findings = _run("test-chart-phase3")
-        ns002 = [f for f in findings if f["rule_id"] == "HLM-NS-002"]
-        assert len(ns002) >= 1
-        assert ns002[0]["severity"] == "MEDIUM"
-        assert ".Release.Namespace" in ns002[0]["message"]
-
-    def test_ns_002_with_namespace_schema(self):
-        """NS-002 should not fire when schema constrains namespace."""
-        with tempfile.TemporaryDirectory() as td:
-            (Path(td) / "Chart.yaml").write_text(
-                "apiVersion: v2\nname: test\nversion: 1.0.0\n"
-            )
-            (Path(td) / "values.yaml").write_text("replicaCount: 1\n")
-            import json
-            (Path(td) / "values.schema.json").write_text(json.dumps({
-                "$schema": "https://json-schema.org/draft-07/schema#",
-                "type": "object",
-                "properties": {
-                    "namespace": {
-                        "type": "string",
-                        "enum": ["my-app-ns", "staging-ns"],
-                    },
-                },
-            }))
-            templates_dir = Path(td) / "templates"
-            templates_dir.mkdir()
-            (templates_dir / "deployment.yaml").write_text(
-                "metadata:\n  namespace: {{ .Release.Namespace }}\n"
-            )
-            chart = parse_chart_dir(td)
-            config = ScannerConfig()
-            findings = run_checks(chart, config)
-            assert "HLM-NS-002" not in [f["rule_id"] for f in findings]
-
-    def test_ns_002_no_release_namespace_clean(self):
-        """NS-002 should not fire when templates don't use .Release.Namespace."""
-        findings = _run("clean-chart")
         assert "HLM-NS-002" not in _rule_ids(findings)
 
 

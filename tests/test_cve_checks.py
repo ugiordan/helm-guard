@@ -42,6 +42,27 @@ class TestSymlinkLock:
         assert "HLM-SEC-002" not in _rule_ids(findings)
 
 
+class TestPluginVersionTraversal:
+    def test_plugin_version_traversal_detected(self):
+        import tempfile
+        with tempfile.TemporaryDirectory() as td:
+            (Path(td) / "Chart.yaml").write_text(
+                "apiVersion: v2\nname: t\nversion: 1.0.0\n"
+            )
+            (Path(td) / "values.yaml").write_text("{}\n")
+            (Path(td) / "plugin.yaml").write_text(
+                'name: p\nversion: "../../evil"\n'
+            )
+            findings = run_checks(parse_chart_dir(td), ScannerConfig())
+        sec004 = [f for f in findings if f["rule_id"] == "HLM-SEC-004"]
+        assert len(sec004) == 1
+        assert sec004[0]["severity"] == "HIGH"
+
+    def test_clean_chart_no_plugin_yaml(self):
+        findings = _run("clean-chart")
+        assert "HLM-SEC-004" not in _rule_ids(findings)
+
+
 class TestDNSExfiltration:
     def test_gethostbyname_detected(self):
         findings = _run("cve-chart")

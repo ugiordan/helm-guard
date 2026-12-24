@@ -460,6 +460,45 @@ class TestSEC014:
 
 
 # ---------------------------------------------------------------------------
+# SEC-015: Default kubebuilder scaffolding name collision
+# ---------------------------------------------------------------------------
+class TestSEC015:
+    def test_positive_scaffolding_name(self):
+        from helm_guard.checks.security import check_sec_015
+        chart = _make_chart(templates=[_tmpl(
+            "apiVersion: v1\n"
+            "kind: Service\n"
+            "metadata:\n"
+            "  name: controller-manager\n"
+        )])
+        findings = _run_check(check_sec_015, chart)
+        assert any(f["rule_id"] == "HLM-SEC-015" for f in findings)
+
+    def test_templated_name_is_not_scaffolding(self):
+        from helm_guard.checks.security import check_sec_015
+        chart = _make_chart(templates=[_tmpl(
+            "apiVersion: v1\n"
+            "kind: Service\n"
+            "metadata:\n"
+            '  name: {{ include "chart.fullname" . }}-controller-manager\n'
+        )])
+        findings = _run_check(check_sec_015, chart)
+        assert not any(f["rule_id"] == "HLM-SEC-015" for f in findings)
+
+    def test_deeply_nested_name_is_not_scaffolding(self):
+        from helm_guard.checks.security import check_sec_015
+        chart = _make_chart(templates=[_tmpl(
+            "spec:\n"
+            "  template:\n"
+            "    spec:\n"
+            "      containers:\n"
+            "        - name: manager-role\n"
+        )])
+        findings = _run_check(check_sec_015, chart)
+        assert not any(f["rule_id"] == "HLM-SEC-015" for f in findings)
+
+
+# ---------------------------------------------------------------------------
 # PIN-006: Mutable image tag in values
 # ---------------------------------------------------------------------------
 class TestPIN006:
@@ -473,15 +512,30 @@ class TestPIN006:
         findings = _run_check(check_pin_006, chart)
         assert any(f["rule_id"] == "HLM-PIN-006" for f in findings)
 
-    def test_positive_empty_tag(self):
-        from helm_guard.checks.pinning import check_pin_006
+    def test_empty_tag_flags_potential_latest_fallback(self):
+        from helm_guard.checks import run_checks
+        from ruamel.yaml import YAML
+
+        values = YAML(typ="rt").load('image:\n  repository: nginx\n  tag: ""\n')
+        chart = _make_chart(values=values)
+        findings = [
+            f for f in run_checks(chart, ScannerConfig())
+            if f["rule_id"] in {"HLM-PIN-003", "HLM-PIN-006"}
+        ]
+        assert [
+            (f["rule_id"], f["severity"], f["path"], f["line_start"], f["tag"])
+            for f in findings
+        ] == [("HLM-PIN-006", "HIGH", "image.tag", 3, "")]
+
+    def test_numeric_tag_is_normalized(self):
+        """YAML users write unquoted numeric tags; the image must stay scannable."""
+        from helm_guard.checks.pinning import check_mutable_image_tag
         from ruamel.yaml import YAML
         import io
-        yaml = YAML(typ="rt")
-        values = yaml.load(io.StringIO('image:\n  repository: nginx\n  tag: ""\n'))
+        values = YAML(typ="rt").load(io.StringIO("image:\n  repository: nginx\n  tag: 14\n"))
         chart = _make_chart(values=values)
-        findings = _run_check(check_pin_006, chart)
-        assert any(f["rule_id"] == "HLM-PIN-006" for f in findings)
+        findings = _run_check(check_mutable_image_tag, chart)
+        assert [f["image"] for f in findings if f["rule_id"] == "HLM-PIN-003"] == ["nginx:14"]
 
     def test_negative_semver_tag(self):
         from helm_guard.checks.pinning import check_pin_006

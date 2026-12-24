@@ -20,7 +20,7 @@ from helm_guard.parser import ChartInfo
 
 logger = logging.getLogger(__name__)
 
-_EXPECTED_MIN_CHECKS = 51
+_EXPECTED_MIN_CHECKS = 50
 
 _loaded = get_all_checks()
 if len(_loaded) < _EXPECTED_MIN_CHECKS:

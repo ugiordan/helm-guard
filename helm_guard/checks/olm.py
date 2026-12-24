@@ -7,6 +7,7 @@ import re
 from typing import Any
 
 from helm_guard.checks._common import _finding, register_check, yaml_key_line
+from helm_guard.checks.namespace import namespace_placement_findings
 from helm_guard.config import ScannerConfig
 from helm_guard.parser import ChartInfo
 
@@ -14,7 +15,6 @@ from helm_guard.parser import ChartInfo
 _INSTALL_PLAN_AUTO_RE = re.compile(r"installPlanApproval:\s*Automatic")
 _STARTING_CSV_RE = re.compile(r"startingCSV:")
 _COMMUNITY_SOURCE_RE = re.compile(r"source:\s*community-operators")
-_NAMESPACE_RE = re.compile(r"namespace:\s*(\S+)")
 
 
 def _walk_for_key(data: Any, target_key: str, path: str = "") -> list[tuple[str, Any, int]]:
@@ -153,52 +153,7 @@ def check_community_catalog(chart: ChartInfo, config: ScannerConfig) -> list[dic
 @register_check
 def check_operator_privileged_namespace(chart: ChartInfo, config: ScannerConfig) -> list[dict]:
     """HLM-OLM-003: Operator in privileged namespace."""
-    findings = []
-    values_path = os.path.join(chart.chart_dir, "values.yaml")
-
-    # Tier 1: check values.yaml for namespace fields matching privileged list
-    for dotpath, val, line in _walk_for_key(chart.values_yaml, "namespace"):
-        if isinstance(val, str) and val.strip() in config.privileged_namespaces:
-            findings.append(_finding(
-                rule_id="HLM-OLM-003",
-                severity="MEDIUM",
-                title="Operator in privileged namespace",
-                chart_dir=chart.chart_dir,
-                file_path=values_path,
-                line=line,
-                message=(
-                    f"'{dotpath}' is set to privileged namespace '{val}'. "
-                    f"Operators should use dedicated namespaces."
-                ),
-                cwe="CWE-269",
-                remediation="Use a dedicated namespace for operators instead of privileged namespaces",
-            ))
-
-    # Tier 2: regex fallback on template files
-    for tmpl in chart.template_files:
-        for lineno, line_text in enumerate(tmpl.content.splitlines(), start=1):
-            match = _NAMESPACE_RE.search(line_text)
-            if match:
-                ns_value = match.group(1).strip().strip('"').strip("'")
-                # Skip Go template expressions
-                if "{{" in ns_value:
-                    continue
-                if ns_value in config.privileged_namespaces:
-                    findings.append(_finding(
-                        rule_id="HLM-OLM-003",
-                        severity="MEDIUM",
-                        title="Operator in privileged namespace",
-                        chart_dir=chart.chart_dir,
-                        file_path=tmpl.path,
-                        line=lineno,
-                        message=(
-                            f"Hardcoded namespace '{ns_value}' is a privileged namespace. "
-                            f"Use a dedicated namespace."
-                        ),
-                        cwe="CWE-269",
-                        remediation="Use a dedicated namespace for operators",
-                    ))
-    return findings
+    return namespace_placement_findings(chart, config, olm=True)
 
 
 @register_check

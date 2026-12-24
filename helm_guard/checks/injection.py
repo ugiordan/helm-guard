@@ -3,23 +3,24 @@
 from __future__ import annotations
 
 import re
+from collections.abc import Iterator
+from dataclasses import replace
+from functools import partial
+
+from ruamel.yaml import YAML
+from ruamel.yaml.nodes import MappingNode, ScalarNode, SequenceNode
 
 from helm_guard.checks._common import _finding, register_check
 from helm_guard.config import ScannerConfig
-from helm_guard.parser import ChartInfo
-
-_TPL_RE = re.compile(r"\{\{-?\s*(?:\$?\w+\s*:=\s*)?tpl\b")
-
-# Shell context patterns: lines containing sh -c, bash -c, or script:
-# Known limitation (D-05): exec-form shell commands (e.g. ["/bin/sh", "-c", ...]),
-# python -c, eval in configmap data, and heredoc patterns (sh <<EOF) are not detected.
-_SHELL_CONTEXT_RE = re.compile(r"(sh\s+-c|bash\s+-c|/bin/sh\s+-c|/bin/bash\s+-c|\bscript:)")
-
-# Detect YAML list items that indicate we're entering a shell command block
-# e.g., "- sh", "- /bin/sh", "- bash", "- /bin/bash"
-_SHELL_CMD_RE = re.compile(r"^\s*-\s+(sh|bash|/bin/sh|/bin/bash)\s*$")
-# The -c flag on its own line in a YAML list
-_SHELL_FLAG_RE = re.compile(r"^\s*-\s+-c\s*$")
+from helm_guard.manifests import yaml_documents
+from helm_guard.parser import ChartInfo, TemplateFile, read_bundled_file
+from helm_guard.template_actions import (
+    CHART_CONTEXT,
+    EvaluatedAction,
+    TemplateFlow,
+    TplCall,
+    Value,
+)
 
 # .Values reference
 _VALUES_RE = re.compile(r"\.Values\.[a-zA-Z0-9_.]+")
@@ -31,121 +32,192 @@ _NAME_FIELD_RE = re.compile(r"^\s*name:")
 _TRUNC_RE = re.compile(r"trunc\s+63")
 
 
+def _tpl_calls(chart: ChartInfo) -> Iterator[tuple[str, int, TplCall]]:
+    loader = partial(read_bundled_file, chart.chart_dir)
+    inspected: set[tuple[str | None, Value]] = set()
+    active: set[tuple[str | None, Value]] = set()
+
+    def inspect(
+        content: str, path: str, context: Value, offset: int = 0, depth: int = 0,
+    ) -> Iterator[tuple[str, int, TplCall]]:
+        if "tpl" not in content:
+            return
+        flow = TemplateFlow(loader, context)
+        for evaluation in flow.evaluate(content):
+            line = offset + evaluation.action.line
+            for call in evaluation.calls:
+                source = call.source
+                identity = (source.path, call.context)
+                if source.literal is not None and (depth >= 16 or identity in active):
+                    yield path, line, replace(call, source=Value())
+                else:
+                    yield path, line, call
+                    if source.literal is None:
+                        continue
+                    if source.path is None:
+                        yield from inspect(source.literal, path, call.context, line - 1, depth + 1)
+                    elif identity not in inspected:
+                        active.add(identity)
+                        yield from inspect(source.literal, source.path, call.context, depth=depth + 1)
+                        active.remove(identity)
+                        inspected.add(identity)
+    for template in chart.template_files:
+        yield from inspect(template.content, template.path, CHART_CONTEXT)
+
+
+def _injection_templates(chart: ChartInfo) -> Iterator[TemplateFile]:
+    yield from chart.template_files
+    visited = {template.path for template in chart.template_files}
+    for _, _, call in _tpl_calls(chart):
+        source = call.source
+        if source.path is not None and source.literal is not None and source.path not in visited:
+            visited.add(source.path)
+            yield TemplateFile(source.path, source.literal)
+
+
 @register_check
 def check_tpl_function(chart: ChartInfo, config: ScannerConfig) -> list[dict]:
-    """HLM-INJ-001: tpl function usage in templates."""
+    """HLM-INJ-001: Untrusted or unresolved tpl source."""
     findings = []
-    for tmpl in chart.template_files:
-        for lineno, line in enumerate(tmpl.content.splitlines(), start=1):
-            if _TPL_RE.search(line):
-                findings.append(_finding(
-                    rule_id="HLM-INJ-001",
-                    severity="CRITICAL",
-                    title="tpl function usage",
-                    chart_dir=chart.chart_dir,
-                    file_path=tmpl.path,
-                    line=lineno,
-                    message=(
-                        "Template uses 'tpl' function which executes input as a Go template, "
-                        "enabling arbitrary code execution."
-                    ),
-                    cwe="CWE-94",
-                    remediation="Avoid 'tpl' entirely. Use direct value interpolation instead.",
-                ))
+    for path, line, call in _tpl_calls(chart):
+        source = call.source
+        if source.literal is not None:
+            continue
+        if source.source is not None:
+            severity = "CRITICAL"
+            message = f"'{source.source}' can supply the template text evaluated by tpl."
+        else:
+            severity = "HIGH"
+            message = "Could not verify that the template text evaluated by tpl is chart-authored."
+        findings.append(_finding(
+            "HLM-INJ-001", severity, "Untrusted or unresolved tpl source", chart.chart_dir,
+            path, line, message,
+            cwe="CWE-94",
+            remediation="Use chart-authored template text and pass configurable values as data.",
+        ))
     return findings
+
+
+def _scripts_in_yaml(node: object) -> list[ScalarNode]:
+    """Find script fields and the command-string argument of literal shell invocations."""
+    scripts = []
+    nodes = [node]
+    visited = set()
+    while nodes:
+        current = nodes.pop()
+        if id(current) in visited:
+            continue
+        visited.add(id(current))
+        if isinstance(current, SequenceNode):
+            nodes.extend(current.value)
+            continue
+        if not isinstance(current, MappingNode):
+            continue
+        fields = {}
+        for key, value in current.value:
+            if isinstance(key, ScalarNode):
+                fields[key.value] = value
+            nodes.append(value)
+        script = fields.get("script")
+        if isinstance(script, ScalarNode):
+            scripts.append(script)
+        command = fields.get("command")
+        if not isinstance(command, SequenceNode) or not command.value:
+            continue
+        executable = command.value[0]
+        if not isinstance(executable, ScalarNode) or executable.value.rsplit("/", 1)[-1] not in {
+            "sh", "bash", "ash", "dash", "ksh", "zsh",
+        }:
+            continue
+        args = fields.get("args")
+        arguments = command.value[1:] + (args.value if isinstance(args, SequenceNode) else [])
+        for index, flag in enumerate(arguments[:-1]):
+            if not isinstance(flag, ScalarNode) or not re.fullmatch(r"-[A-Za-z]+", flag.value):
+                break
+            if "c" in flag.value:
+                script = arguments[index + 1]
+                if isinstance(script, ScalarNode):
+                    scripts.append(script)
+                break
+    return scripts
+
+
+def _shell_output_actions(content: str, evaluations: list[EvaluatedAction]) -> set[int]:
+    """Replace emitters with markers and map their YAML offsets to the original actions."""
+    pieces = []
+    markers = {}
+    length = 0
+    previous = 0
+    for evaluation in evaluations:
+        action = evaluation.action
+        literal = content[previous:action.start]
+        pieces.append(literal)
+        length += len(literal)
+        if evaluation.output is not None:
+            markers[length] = action.start
+            pieces.append("x")
+            length += 1
+        previous = action.end
+    pieces.append(content[previous:])
+    spans: list[tuple[int, int]] = []
+    for offset, document in yaml_documents("".join(pieces)):
+        try:
+            node = YAML(typ="safe").compose(document)
+            spans.extend((offset + script.start_mark.index, offset + script.end_mark.index)
+                         for script in _scripts_in_yaml(node))
+        except Exception:
+            # Untrusted charts: ruamel raises RecursionError and other parser
+            # internals on pathological input; other documents stay scannable.
+            continue
+    return {original for marker, original in markers.items()
+            if any(start <= marker < end for start, end in spans)}
 
 
 @register_check
 def check_values_in_shell_without_quote(chart: ChartInfo, config: ScannerConfig) -> list[dict]:
-    """HLM-INJ-002: Values in shell script without quote."""
+    """HLM-INJ-002: Values interpolated into shell source."""
     findings = []
-    for tmpl in chart.template_files:
-        in_shell_block = False
-        saw_shell_cmd = False
-        shell_base_indent = -1
-        in_block_scalar = False
-        block_scalar_indent = -1
-        for lineno, line in enumerate(tmpl.content.splitlines(), start=1):
-            stripped = line.rstrip()
-            current_indent = len(line) - len(line.lstrip()) if stripped else 0
+    loader = partial(read_bundled_file, chart.chart_dir)
+    inspected: set[tuple[str, Value]] = set()
 
-            # Detect inline shell context (sh -c on same line)
-            if _SHELL_CONTEXT_RE.search(line):
-                in_shell_block = True
-                shell_base_indent = current_indent
+    def inspect_script(action: EvaluatedAction, path: str, offset: int = 0, depth: int = 0) -> None:
+        output = action.output
+        if output is None:
+            return
+        if output.source is not None and not output.namespace_validated:
+            findings.append(_finding(
+                "HLM-INJ-002", "HIGH", "Values interpolated into shell source", chart.chart_dir,
+                path, offset + action.action.line, f"'{output.source}' is interpolated into shell source.",
+                cwe="CWE-78", remediation=(
+                    "Pass values as separate process arguments, or as environment variables "
+                    "expanded with shell quoting in a static script."
+                ),
+            ))
 
-            # Detect multi-line YAML list shell pattern:
-            # - sh / - bash (line N), then - -c (line N+1), then block content
-            if _SHELL_CMD_RE.match(stripped):
-                saw_shell_cmd = True
-            elif saw_shell_cmd and _SHELL_FLAG_RE.match(stripped):
-                in_shell_block = True
-                # Use indent - 1 so that sibling list items (same indent as
-                # "- -c") are still considered inside the shell block.
-                shell_base_indent = current_indent - 1
-                saw_shell_cmd = False
-            elif saw_shell_cmd:
-                saw_shell_cmd = False
+        def inspect_call(call: TplCall) -> None:
+            source = call.source
+            if source.literal is None or depth >= 16:
+                return
+            if source.path is not None:
+                if (source.path, call.context) in inspected:
+                    return
+                inspected.add((source.path, call.context))
+            nested_offset = 0 if source.path is not None else offset + action.action.line - 1
+            for nested in TemplateFlow(loader, call.context).evaluate(source.literal):
+                inspect_script(nested, source.path or path, nested_offset, depth + 1)
 
-            # Reset shell block when indentation drops to or below the shell
-            # command start level, but only for non-empty lines that aren't
-            # block scalar markers (|, >, - |, etc.)
-            if in_shell_block and stripped and shell_base_indent >= 0:
-                is_block_marker = stripped.endswith("|") or stripped.endswith(">")
-                if current_indent <= shell_base_indent and not is_block_marker:
-                    if not _SHELL_CONTEXT_RE.search(line) and not _SHELL_FLAG_RE.match(stripped) and not _SHELL_CMD_RE.match(stripped):
-                        in_shell_block = False
+        for call in action.calls:
+            inspect_call(call)
+        if output.tpl is not None and all(call != output.tpl for call in action.calls):
+            # tpl output captured in a variable and emitted here.
+            inspect_call(output.tpl)
 
-            # Track block scalar entry (lines ending with | or >)
-            if stripped.endswith("|") or stripped.endswith(">") or stripped.endswith("|-") or stripped.endswith(">-"):
-                in_block_scalar = True
-                block_scalar_indent = current_indent
-
-            # Exit block scalar when indentation drops below the marker
-            if in_block_scalar and stripped and current_indent <= block_scalar_indent:
-                if not (stripped.endswith("|") or stripped.endswith(">") or stripped.endswith("|-") or stripped.endswith(">-")):
-                    in_block_scalar = False
-
-            # Check for .Values in shell contexts
-            if in_shell_block and _VALUES_RE.search(line):
-                # Check each .Values reference individually for quote protection
-                for ref_match in _VALUES_RE.finditer(line):
-                    ref_text = ref_match.group(0)
-                    ref_start = ref_match.start()
-                    # Find the closing }} after this reference
-                    closing = line.find("}}", ref_start)
-                    if closing == -1:
-                        closing = len(line)
-                    segment = line[ref_start:closing]
-                    if re.search(r'\|\s*(quote|squote)', segment):
-                        continue  # This specific ref is quoted
-                    findings.append(_finding(
-                        rule_id="HLM-INJ-002",
-                        severity="HIGH",
-                        title="Values in shell context without quote",
-                        chart_dir=chart.chart_dir,
-                        file_path=tmpl.path,
-                        line=lineno,
-                        message=(
-                            f"'{ref_text}' used in shell context without piping through 'quote'. "
-                            "This enables shell injection via crafted values."
-                        ),
-                        cwe="CWE-78",
-                        remediation="Pipe values through 'quote' in shell contexts: {{ .Values.foo | quote }}",
-                    ))
-                continue  # Don't fall through to later checks for this line
-
-            if stripped == "" or stripped.startswith("---"):
-                if stripped.startswith("---"):
-                    in_shell_block = False
-                    saw_shell_cmd = False
-                    shell_base_indent = -1
-                    in_block_scalar = False
-                elif not in_block_scalar:
-                    in_shell_block = False
-                    saw_shell_cmd = False
-                    shell_base_indent = -1
-
+    for template in chart.template_files:
+        evaluations = list(TemplateFlow(loader).evaluate(template.content))
+        shell_actions = _shell_output_actions(template.content, evaluations)
+        for action in evaluations:
+            if action.action.start in shell_actions:
+                inspect_script(action, template.path)
     return findings
 
 
@@ -205,7 +277,7 @@ _GO_COMMENT_FULL_RE = re.compile(r'\{\{-?\s*/\*.*?\*/\s*-?\}\}', re.DOTALL)
 def check_inj_004(chart: ChartInfo, config: ScannerConfig) -> list[dict]:
     """HLM-INJ-004: lookup function in templates."""
     findings = []
-    for tmpl in chart.template_files:
+    for tmpl in _injection_templates(chart):
         for i, line in enumerate(tmpl.content.splitlines(), 1):
             cleaned_line = _GO_COMMENT_FULL_RE.sub('', line)
             if _LOOKUP_RE.search(cleaned_line):
@@ -229,7 +301,7 @@ def check_inj_004(chart: ChartInfo, config: ScannerConfig) -> list[dict]:
 def check_inj_005(chart: ChartInfo, config: ScannerConfig) -> list[dict]:
     """HLM-INJ-005: env or expandenv function in templates."""
     findings = []
-    for tmpl in chart.template_files:
+    for tmpl in _injection_templates(chart):
         for i, line in enumerate(tmpl.content.splitlines(), 1):
             cleaned_line = _GO_COMMENT_FULL_RE.sub('', line)
             if _ENV_RE.search(cleaned_line) or _ENV_PIPE_RE.search(cleaned_line):
@@ -249,7 +321,7 @@ def check_inj_005(chart: ChartInfo, config: ScannerConfig) -> list[dict]:
 def check_inj_006(chart: ChartInfo, config: ScannerConfig) -> list[dict]:
     """HLM-INJ-006: .Files.Get or .Files.Glob with Values input."""
     findings = []
-    for tmpl in chart.template_files:
+    for tmpl in _injection_templates(chart):
         for i, line in enumerate(tmpl.content.splitlines(), 1):
             if _FILES_VALUES_RE.search(line):
                 findings.append(_finding(
@@ -296,7 +368,7 @@ _GETHOSTBYNAME_RE = re.compile(r"\{\{-?\s*.*\bgetHostByName\b")
 def check_inj_008(chart: ChartInfo, config: ScannerConfig) -> list[dict]:
     """HLM-INJ-008: getHostByName function in templates."""
     findings = []
-    for tmpl in chart.template_files:
+    for tmpl in _injection_templates(chart):
         for i, line in enumerate(tmpl.content.splitlines(), 1):
             if line.strip().startswith("#"):
                 continue
@@ -326,7 +398,7 @@ _FS_SPRIG_RE = re.compile(
 def check_inj_009(chart: ChartInfo, config: ScannerConfig) -> list[dict]:
     """HLM-INJ-009: Filesystem-probing sprig function in template."""
     findings = []
-    for tmpl in chart.template_files:
+    for tmpl in _injection_templates(chart):
         for i, line in enumerate(tmpl.content.splitlines(), 1):
             stripped = line.strip()
             if stripped.startswith("#"):
