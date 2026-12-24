@@ -88,7 +88,7 @@ def resolve_truthy(value: Value, values: dict) -> bool | None:
     """Go-template truthiness including values.yaml lookups; None when unknown."""
     if value is None or value.fields is not None or value.chart_context:
         return None
-    if value.literal is not None:
+    if value.boolean is not None or value.literal is not None:
         return truthy(value)
     source = value.source
     if not source or not source.startswith(".Values.") or not value.definite:
@@ -213,15 +213,27 @@ def _project_body(
         head = tokens[0] if tokens else ""
         if head in {"if", "with", "range"}:
             truth = resolve_truthy(evaluation.condition, values) if evaluation.condition is not None else None
-            frames.append({"truth": truth, "blank": truth is not True})
+            frames.append({"truth": truth, "blank": truth is not True, "dead": False})
         elif head == "else":
             frame = frames[-1] if frames else None
             if len(tokens) > 1 and tokens[1] in {"if", "with"} and frame is not None:
                 frames.pop()
-                truth = resolve_truthy(evaluation.condition, values) if evaluation.condition is not None else None
-                frames.append({"truth": truth, "blank": truth is not True})
+                if frame["truth"] is True or frame["dead"]:
+                    # An earlier arm matched; later arms never run.
+                    frames.append({"truth": True, "blank": True, "dead": True})
+                elif frame["truth"] is None:
+                    # Whether this arm runs depends on an unknown earlier arm.
+                    frames.append({"truth": None, "blank": True, "dead": False})
+                else:
+                    truth = resolve_truthy(evaluation.condition, values) if evaluation.condition is not None else None
+                    frames.append({"truth": truth, "blank": truth is not True, "dead": False})
             elif frame is not None:
-                frame["blank"] = False if frame["truth"] is False else True
+                if frame["truth"] is True or frame["dead"]:
+                    frame.update({"truth": True, "blank": True, "dead": True})
+                elif frame["truth"] is None:
+                    frame.update({"truth": None, "blank": True})
+                else:
+                    frame["blank"] = False
             fragments.append(padding)
         elif head == "end":
             if frames:

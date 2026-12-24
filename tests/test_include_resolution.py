@@ -81,23 +81,23 @@ class TestEvaluatorBindings:
 
     def test_bare_boolean_literals(self):
         from helm_guard.template_actions import Value, truthy
-        assert truthy(Value(literal="true")) is True
-        assert truthy(Value(literal="false")) is False
+        assert truthy(Value(boolean=True)) is True
+        assert truthy(Value(boolean=False)) is False
+        assert truthy(Value(literal="false")) is True  # Go: non-empty string
         assert truthy(Value(literal="")) is False
         assert truthy(Value()) is None
 
     def test_eq_and_haskey_literals(self):
-        context = None
         from helm_guard.template_actions import Value
         context = Value(fields=(("ns", Value(literal="kube-system")),))
         eq_true = self._evaluate('{{ eq "a" "a" }}')
         eq_false = self._evaluate('{{ eq "a" "b" }}')
         has = self._evaluate('{{ hasKey . "ns" }}', context)
         missing = self._evaluate('{{ hasKey . "other" }}', context)
-        assert eq_true[0].output == Value(literal="true")
-        assert eq_false[0].output == Value(literal="false")
-        assert has[0].output == Value(literal="true")
-        assert missing[0].output == Value(literal="false")
+        assert eq_true[0].output == Value(boolean=True)
+        assert eq_false[0].output == Value(boolean=False)
+        assert has[0].output == Value(boolean=True)
+        assert missing[0].output == Value(boolean=False)
 
     def test_index_chains_literal_key(self):
         actions = self._evaluate('{{ $name := "odm" }}{{ index .Values.operator $name }}')
@@ -119,9 +119,9 @@ class TestEvaluatorBindings:
         from helm_guard.template_actions import TemplateFlow
         flow = TemplateFlow(lambda _: None, values=values)
         actions = list(flow.evaluate('{{ hasKey .Values.operator.odm.olm "createNamespace" }}'))
-        assert actions[0].output is not None and actions[0].output.literal == "true"
+        assert actions[0].output is not None and actions[0].output.boolean is True
         actions = list(flow.evaluate('{{ hasKey .Values.operator.odm.olm "missing" }}'))
-        assert actions[0].output is not None and actions[0].output.literal == "false"
+        assert actions[0].output is not None and actions[0].output.boolean is False
 
 
 class TestProjectInclude:
@@ -242,6 +242,13 @@ class TestProjectInclude:
         registry = build_registry([TF(path="templates/_lib.tpl", content=content)])
         assert self._project("lib.big", self._context(), registry, {}) is None
 
+
+    def test_string_false_condition_is_truthy(self):
+        """Go treats any non-empty string as truthy; only booleans are falsy."""
+        flow = TemplateFlow(lambda _: None)
+        actions = list(flow.evaluate('{{ $s := "safe" }}{{ if "false" }}{{ $s = .Values.payload }}{{ end }}{{ tpl $s . }}'))
+        conditions = [e for e in actions if e.condition is not None]
+        assert truthy(conditions[0].condition) is True
 
     def test_definite_reassignment_in_true_branch(self):
         """A definitely-executed reassignment must replace the old source."""

@@ -119,10 +119,16 @@ def walk_values(source: str, values: dict | None) -> object:
 
 
 def truthy(value: Value) -> bool | None:
-    """Go-template truthiness for statically known literals; None when unknown."""
+    """Go-template truthiness; None when unknown.
+
+    Booleans are their own truth; any non-empty string is truthy (Go),
+    including the string "false".
+    """
+    if value.boolean is not None:
+        return value.boolean
     if value.literal is None:
         return None
-    return value.literal not in ("", "false")
+    return value.literal != ""
 
 
 @dataclass(frozen=True)
@@ -251,7 +257,7 @@ class TemplateFlow:
         if literal is not None:
             return Value(literal=literal)
         if token in {"true", "false"}:
-            return Value(literal=token)
+            return Value(boolean=token == "true")
         if token == "$":
             return self._scope.root
         if token == ".":
@@ -279,8 +285,14 @@ class TemplateFlow:
                     return value
                 return self._chain(token, value, rest)
             return _UNKNOWN
-        if context.chart_context and (chain == "Values" or chain.startswith("Values.")):
+        values_chain = chain == "Values" or chain.startswith("Values.")
+        if context.chart_context and values_chain:
             return self._guarded(token, Value(source="." + chain))
+        if values_chain and context.source is None:
+            # Unknown context (e.g. a define body before include expansion):
+            # chart values remain the taint source, but the value is not
+            # definite, so exact identity resolution declines.
+            return Value(source="." + chain, definite=False)
         if context.source is not None:
             return self._guarded(token, Value(source=context.source + "." + chain, definite=context.definite))
         return _UNKNOWN
@@ -292,6 +304,10 @@ class TemplateFlow:
             source = args[0] if args else _UNKNOWN
             context = args[1] if len(args) >= 2 else _UNKNOWN
             calls.append(TplCall(source, context))
+            # Literal tpl text is chart-authored; the rendered output's
+            # provenance is the nested interpolation, inspectable via .tpl.
+            if source.literal is not None:
+                return Value(tpl=TplCall(source, context))
             return _as_data(source)
         if head.endswith(".Files.Get") and args:
             receiver = head.removesuffix(".Files.Get") or "."
@@ -315,16 +331,17 @@ class TemplateFlow:
         if head == "hasKey" and len(args) >= 2 and args[1].literal is not None:
             if args[0].fields is not None:
                 known = any(key == args[1].literal for key, _ in args[0].fields)
-                return Value(literal="true" if known else "false")
+                return Value(boolean=known)
             node = walk_values(args[0].source or "", self._values)
             if isinstance(node, dict):
-                known = args[1].literal in node
-                return Value(literal="true" if known else "false")
+                return Value(boolean=args[1].literal in node)
             return _UNKNOWN
-        if (head in {"eq", "ne"} and len(args) == 2
-                and args[0].literal is not None and args[1].literal is not None):
-            equal = args[0].literal == args[1].literal
-            return Value(literal="true" if equal != (head == "ne") else "false")
+        if head in {"eq", "ne"} and len(args) == 2:
+            left, right = args
+            if left.literal is not None and right.literal is not None:
+                return Value(boolean=(left.literal == right.literal) != (head == "ne"))
+            if left.boolean is not None and right.boolean is not None:
+                return Value(boolean=(left.boolean == right.boolean) != (head == "ne"))
         if head in {"get", "index"} and len(args) >= 2 and args[0].source is not None:
             key = args[1].literal
             if key is None and args[1].source is not None:

@@ -194,17 +194,23 @@ def check_values_in_shell_without_quote(chart: ChartInfo, config: ScannerConfig)
                 ),
             ))
 
-        for call in action.calls:
+        def inspect_call(call: TplCall) -> None:
             source = call.source
             if source.literal is None or depth >= 16:
-                continue
+                return
             if source.path is not None:
                 if (source.path, call.context) in inspected:
-                    continue
+                    return
                 inspected.add((source.path, call.context))
             nested_offset = 0 if source.path is not None else offset + action.action.line - 1
             for nested in TemplateFlow(loader, call.context).evaluate(source.literal):
                 inspect_script(nested, source.path or path, nested_offset, depth + 1)
+
+        for call in action.calls:
+            inspect_call(call)
+        if output.tpl is not None and all(call != output.tpl for call in action.calls):
+            # tpl output captured in a variable and emitted here.
+            inspect_call(output.tpl)
 
     for template in chart.template_files:
         evaluations = list(TemplateFlow(loader).evaluate(template.content))

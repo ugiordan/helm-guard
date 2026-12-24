@@ -86,6 +86,44 @@ def test_tpl_loop_carried_assignment_is_not_exempt(tmp_path):
     assert [f["severity"] for f in _find(chart, "HLM-INJ-001")] == ["HIGH"]
 
 
+def test_tpl_binding_reaches_shell_source(tmp_path):
+    """tpl output stored in a variable still interpolates values into shell."""
+    chart = _chart(tmp_path, "script: |\n  {{ $run := tpl `echo {{ .Values.payload }}` . }}\n  {{ $run }}\n")
+    findings = _find(chart, "HLM-INJ-002")
+    assert [f["line_start"] for f in findings] == [3]
+    assert ".Values.payload" in findings[0]["message"]
+
+
+def test_include_wrapped_shell_helper_is_scanned(tmp_path):
+    """Shell sources inside defines called via include must not lose .Values provenance."""
+    chart = _chart(tmp_path,
+                   '{{ include "lib.run" . }}\n',
+                   )
+    (chart / "templates" / "_lib.tpl").write_text(
+        '{{- define "lib.run" -}}\ncommand:\n  - sh\n  - -c\n  - echo {{ .Values.payload }}\n{{- end -}}\n'
+    )
+    findings = _find(chart, "HLM-INJ-002", "payload")
+    assert findings and "_lib.tpl" in findings[0]["file"]
+
+
+def test_else_if_chain_emits_only_first_matching_arm(tmp_path):
+    """Helm emits the first true arm; later arms must not create duplicate keys."""
+    tmpl = '{{ include "lib.sub" (dict "namespace" .Values.ns) }}'
+    lib = (
+        '{{- define "lib.sub" -}}\napiVersion: operators.coreos.com/v1alpha1\n'
+        'kind: Subscription\nmetadata:\n'
+        '{{- if true }}\n  namespace: kube-system\n{{- else if true }}\n  namespace: team-a\n{{- end }}\n'
+        "{{- end -}}\n"
+    )
+    chart = _chart(tmp_path, tmpl, "ns: x\n")
+    (chart / "templates" / "_lib.tpl").write_text(lib)
+    findings = [
+        f for f in run_checks(parse_chart_dir(chart), ScannerConfig(privileged_namespaces=["kube-system", "team-a"]))
+        if f["rule_id"] in {"HLM-OLM-003", "HLM-NS-001"}
+    ]
+    assert [(f["rule_id"], f["namespace"]) for f in findings] == [("HLM-OLM-003", "kube-system")]
+
+
 def test_pathological_nesting_does_not_crash_the_scan(tmp_path):
     """Deeply nested YAML raises RecursionError inside the parser; it must not escape."""
     chart = _chart(tmp_path, "a:\n" + "".join("  " * i + "- b:\n" for i in range(1, 200)))
