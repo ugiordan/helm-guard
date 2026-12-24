@@ -92,6 +92,42 @@ def test_pathological_nesting_does_not_crash_the_scan(tmp_path):
     assert _find(chart, "HLM-NS-001") == []
 
 
+def test_deep_dict_context_does_not_abort_injection_scan(tmp_path):
+    """A crafted chart must not crash tpl-context hashing (CWE-674)."""
+    chain = '{{ $ctx := dict "next" "leaf" }}'
+    for _ in range(600):
+        chain += '{{ $ctx = dict "next" $ctx }}'
+    chain += '{{ tpl "fixed" $ctx }}'
+    chart = _chart(tmp_path, chain)
+    assert _find(chart, "HLM-INJ-001") == []
+
+
+def test_injection_scan_survives_unparseable_deep_document(tmp_path):
+    """A RecursionError document must not discard findings from later documents."""
+    deep = "a:\n" + "".join("  " * i + "- b:\n" for i in range(1, 300))
+    template = deep + "---\nscript: |\n  echo {{ .Values.payload }}\n"
+    chart = _chart(tmp_path, template, "payload: p\n")
+    findings = _find(chart, "HLM-INJ-002")
+    assert [f["line_start"] for f in findings] == [303]
+
+
+def test_dict_context_nesting_is_bounded():
+    """Values nested deeper than the cap degrade to unknown instead of recursing."""
+    from helm_guard.template_actions import TemplateFlow
+    content = '{{ $c := dict "v" "x" }}'
+    for _ in range(100):
+        content += '{{ $c := dict "next" $c }}'
+    content += "{{ $c }}"
+    flow = TemplateFlow(lambda _: None)
+    output = list(flow.evaluate(content))[-1].output
+    assert output is not None
+    depth = 0
+    while output is not None and output.fields is not None:
+        output = output.fields[0][1]
+        depth += 1
+    assert depth < 70
+
+
 def test_tpl_custom_values_field_has_unresolved_provenance(tmp_path):
     chart = _chart(tmp_path, '{{ with (dict "Values" .Values.text) }}{{ tpl .Values $ }}{{ end }}\n')
     assert [f["severity"] for f in _find(chart, "HLM-INJ-001")] == ["CRITICAL"]

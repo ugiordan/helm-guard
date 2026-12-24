@@ -8,7 +8,6 @@ from dataclasses import replace
 from functools import partial
 
 from ruamel.yaml import YAML
-from ruamel.yaml.error import YAMLError
 from ruamel.yaml.nodes import MappingNode, ScalarNode, SequenceNode
 
 from helm_guard.checks._common import _finding, register_check
@@ -166,8 +165,9 @@ def _shell_output_actions(content: str, evaluations: list[EvaluatedAction]) -> s
             node = YAML(typ="safe").compose(document)
             spans.extend((offset + script.start_mark.index, offset + script.end_mark.index)
                          for script in _scripts_in_yaml(node))
-        except YAMLError:
-            # Dynamic structure in one document does not invalidate the others.
+        except Exception:
+            # Untrusted charts: ruamel raises RecursionError and other parser
+            # internals on pathological input; other documents stay scannable.
             continue
     return {original for marker, original in markers.items()
             if any(start <= marker < end for start, end in spans)}
@@ -193,6 +193,7 @@ def check_values_in_shell_without_quote(chart: ChartInfo, config: ScannerConfig)
                     "expanded with shell quoting in a static script."
                 ),
             ))
+
         for call in action.calls:
             source = call.source
             if source.literal is None or depth >= 16:

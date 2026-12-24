@@ -22,6 +22,7 @@ _NAMESPACE_PATTERNS = {
     r"^[a-z0-9]([-a-z0-9]{0,61}[a-z0-9])?$",
     r"^[a-z0-9]([a-z0-9-]{0,61}[a-z0-9])?$",
 }
+_MAX_VALUE_DEPTH = 64
 _STRING_FUNCTIONS = {
     "abbrev", "b64dec", "b64enc", "cat", "coalesce", "default", "first", "get", "indent",
     "index", "join", "last", "lower", "nindent", "print", "printf", "println", "quote",
@@ -75,6 +76,29 @@ class Value:
     chart_context: bool = False
     namespace_validated: bool = False
     fields: tuple[tuple[str, "Value"], ...] | None = None
+    # Whether `source` is the exact rendered value. Transforms and uncertain
+    # branch merges keep the source only as taint for injection checks; exact
+    # identity resolution requires a definite value.
+    definite: bool = True
+    boolean: bool | None = None
+    tpl: "TplCall | None" = None
+    _hash: int = field(init=False, repr=False, compare=False)
+    _depth: int = field(init=False, repr=False, compare=False)
+
+    def __post_init__(self) -> None:
+        # Cached hash keeps hashing O(1) for nested contexts; crafted charts
+        # must not turn identity checks into recursive traversals (CWE-674).
+        depth = 0
+        if self.fields:
+            depth = 1 + max(value._depth for _, value in self.fields)
+        object.__setattr__(self, "_depth", depth)
+        object.__setattr__(self, "_hash", hash((
+            self.source, self.literal, self.path, self.chart_context,
+            self.namespace_validated, self.definite, self.boolean, self.tpl, self.fields,
+        )))
+
+    def __hash__(self) -> int:
+        return self._hash
 
 
 _MISSING = object()
@@ -281,7 +305,10 @@ class TemplateFlow:
                 key = args[index].literal
                 if key is None:
                     return _UNKNOWN
-                pairs.append((key, args[index + 1]))
+                value = args[index + 1]
+                if value._depth >= _MAX_VALUE_DEPTH:
+                    value = _UNKNOWN
+                pairs.append((key, value))
             return Value(fields=tuple(pairs))
         if head == "hasKey" and len(args) >= 2 and args[1].literal is not None:
             if args[0].fields is not None:
