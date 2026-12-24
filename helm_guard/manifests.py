@@ -89,7 +89,7 @@ def _static_scalar(evaluation: EvaluatedAction, values: dict) -> str | None:
 
     source = token.removeprefix("$")
     if (_VALUES_FIELD.fullmatch(token) and evaluation.output is not None
-            and evaluation.output.source == source):
+            and evaluation.output.source == source and evaluation.output.definite):
         resolved: str | None = resolve_literal(Value(source=source), values)
     else:
         resolved = resolve_literal(Value(literal=string_literal(token)), values)

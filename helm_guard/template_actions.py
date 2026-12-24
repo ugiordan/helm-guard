@@ -156,6 +156,7 @@ class _Scope:
     terminates: bool = False
     template_boundary: bool = False
     known_false: bool = False
+    known_true: bool = False
 
 
 def string_literal(token: str) -> str | None:
@@ -170,7 +171,8 @@ def string_literal(token: str) -> str | None:
 
 
 def _as_data(value: Value) -> Value:
-    return Value(source=value.source) if value.source is not None else _UNKNOWN
+    # Taint only: the value flows from this source but may be transformed.
+    return Value(source=value.source, definite=False) if value.source is not None else _UNKNOWN
 
 
 def _assignment(tokens: tuple[str, ...]) -> tuple[tuple[str, ...], str | None, tuple[str, ...]]:
@@ -221,7 +223,7 @@ class TemplateFlow:
     ):
         self._load_file = load_file
         self._values = values
-        self._scopes = [_Scope(context, context, template_boundary=True)]
+        self._scopes = [_Scope(context, context, template_boundary=True, known_true=True)]
         self._condition: Value | None = None
 
     @property
@@ -280,7 +282,7 @@ class TemplateFlow:
         if context.chart_context and (chain == "Values" or chain.startswith("Values.")):
             return self._guarded(token, Value(source="." + chain))
         if context.source is not None:
-            return self._guarded(token, Value(source=context.source + "." + chain))
+            return self._guarded(token, Value(source=context.source + "." + chain, definite=context.definite))
         return _UNKNOWN
 
     def _command(
@@ -328,13 +330,23 @@ class TemplateFlow:
             if key is None and args[1].source is not None:
                 node = walk_values(args[1].source, self._values)
                 key = node if isinstance(node, str) else None
-            if key is not None and string_literal(f'"{key}"') is not None:
-                return Value(source=f"{args[0].source}.{key}")
+            # A key containing '.' cannot be spliced into a source path
+            # without ambiguity against nested dicts; decline it.
+            if key is not None and re.fullmatch(r"[\w-]+", key):
+                return Value(source=f"{args[0].source}.{key}", definite=args[0].definite)
         if head == "include" and args and args[0].literal is not None:
             includes.append(IncludeCall(args[0].literal, args[1] if len(args) >= 2 else _UNKNOWN))
             return _UNKNOWN
         if head in _STRING_FUNCTIONS:
-            return next((_as_data(arg) for arg in args if arg.source is not None), _UNKNOWN)
+            for arg in args:
+                if arg.source is None:
+                    continue
+                # quote/squote wrap the value without changing it; every other
+                # string function may transform it, leaving taint only.
+                if head in {"quote", "squote"}:
+                    return arg
+                return Value(source=arg.source, definite=False)
+            return _UNKNOWN
         return self._operand(head) if not args else _UNKNOWN
 
     def _pipeline(
@@ -396,8 +408,12 @@ class TemplateFlow:
                     previous = scope.variables[name]
                     if scope is self._scope or previous == value:
                         scope.variables[name] = value
+                    elif all(s.known_true for s in self._scopes):
+                        # Definitely executed reassignment replaces the value.
+                        scope.variables[name] = value
                     else:
-                        # An outer binding may retain its old value on another path.
+                        # An outer binding may retain its old value on another
+                        # path; keep the source only as taint.
                         scope.variables[name] = (
                             _as_data(previous) if previous.source else _as_data(value)
                         )
@@ -450,7 +466,11 @@ class TemplateFlow:
                 if len(tokens) > 1 and tokens[1] in {"if", "with"}:
                     self._action(tokens[1:], calls, includes)
                 else:
-                    self._scopes.append(_Scope(self._scope.dot, self._scope.root))
+                    # The else arm runs exactly when the if arm did not.
+                    self._scopes.append(_Scope(
+                        self._scope.dot, self._scope.root,
+                        known_true=completed.known_false, known_false=completed.known_true,
+                    ))
             return None
         if first == "define":
             self._scopes.append(_Scope(_UNKNOWN, _UNKNOWN, template_boundary=True))
@@ -480,9 +500,10 @@ class TemplateFlow:
                     and expression[:2] == ("not", "(") and expression[-1] == ")"):
                 fail_guards = self._guard(expression[2:-1])
             dot = self._scope.dot if first == "if" else value
+            truth = truthy(value)
             self._scopes.append(_Scope(
                 dot, self._scope.root, guards=guards, fail_guards=fail_guards,
-                known_false=truthy(value) is False,
+                known_false=truth is False, known_true=truth is True,
             ))
         if operator is not None:
             self._bind(names, operator, value)

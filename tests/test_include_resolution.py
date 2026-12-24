@@ -4,6 +4,7 @@ from __future__ import annotations
 
 from helm_guard.include_resolution import build_registry
 from helm_guard.parser import TemplateFile
+from helm_guard.template_actions import TemplateFlow, truthy
 
 
 def _file(path: str, content: str) -> TemplateFile:
@@ -240,6 +241,47 @@ class TestProjectInclude:
         content = '{{- define "lib.big" -}}\n' + big + "\n{{- end -}}\n"
         registry = build_registry([TF(path="templates/_lib.tpl", content=content)])
         assert self._project("lib.big", self._context(), registry, {}) is None
+
+
+    def test_definite_reassignment_in_true_branch(self):
+        """A definitely-executed reassignment must replace the old source."""
+        flow = TemplateFlow(
+            lambda _: None, values={"initialNs": "kube-system", "actualNs": "team-a"},
+        )
+        actions = list(flow.evaluate(
+            "{{ $ns := .Values.initialNs }}{{ if true }}{{ $ns = .Values.actualNs }}{{ end }}{{ $ns }}"
+        ))
+        assert actions[-1].output is not None
+        assert actions[-1].output.source == ".Values.actualNs"
+
+    def test_uncertain_reassignment_is_not_resolved_as_previous(self):
+        """A branch that may not run must not leave the previous exact source."""
+        flow = TemplateFlow(
+            lambda _: None, values={"initialNs": "kube-system", "actualNs": "team-a"},
+        )
+        actions = list(flow.evaluate(
+            "{{ $ns := .Values.initialNs }}{{ if .Values.maybe }}{{ $ns = .Values.actualNs }}{{ end }}{{ $ns }}"
+        ))
+        assert actions[-1].output is not None
+        from helm_guard.include_resolution import resolve_literal
+        assert resolve_literal(actions[-1].output, {"initialNs": "kube-system", "actualNs": "team-a", "maybe": True}) is None
+
+    def test_dotted_index_key_declines(self):
+        """A dotted key cannot be spliced into a .Values path; taint stays on the base."""
+        flow = TemplateFlow(
+            lambda _: None,
+            values={"targets": {"team.a": "team-a", "team": {"a": "kube-system"}}},
+        )
+        actions = list(flow.evaluate('{{ index .Values.targets "team.a" }}'))
+        output = actions[0].output
+        assert output is not None
+        assert output.source == ".Values.targets"
+        assert output.definite is False
+    def test_plain_index_key_still_resolves(self):
+        flow = TemplateFlow(lambda _: None, values={"targets": {"team-a": "ok"}})
+        actions = list(flow.evaluate('{{ index .Values.targets "team-a" }}'))
+        assert actions[0].output is not None
+        assert actions[0].output.source == ".Values.targets.team-a"
 
 
 class TestBuildRegistry:

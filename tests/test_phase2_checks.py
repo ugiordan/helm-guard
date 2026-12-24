@@ -437,6 +437,35 @@ metadata:
         )
         assert self._namespace_findings(tmp_path) == []
 
+    def test_transformed_namespace_is_not_resolved_as_exact(self, tmp_path):
+        """trimPrefix changes the value; taint provenance must not become exact."""
+        tmpl = '{{ include "lib.sub" (dict "namespace" .Values.nsBase) }}'
+        lib = (
+            '{{- define "lib.sub" -}}\napiVersion: operators.coreos.com/v1alpha1\n'
+            'kind: Subscription\nmetadata:\n'
+            '  namespace: {{ .namespace | trimPrefix "kube-" }}\n'
+            "{{- end -}}\n"
+        )
+        _write_olm_chart(tmp_path, tmpl, "nsBase: kube-system\n")
+        (tmp_path / "templates" / "_lib.tpl").write_text(lib)
+        assert self._namespace_findings(
+            tmp_path, privileged_namespaces=["system", "kube-system"],
+        ) == []
+
+    def test_quoted_namespace_still_resolves(self, tmp_path):
+        """quote/squote wrap the value without changing it; resolution stands."""
+        tmpl = '{{ include "lib.sub" (dict "namespace" .Values.nsBase) }}'
+        lib = (
+            '{{- define "lib.sub" -}}\napiVersion: operators.coreos.com/v1alpha1\n'
+            'kind: Subscription\nmetadata:\n'
+            '  namespace: {{ .namespace | quote }}\n'
+            "{{- end -}}\n"
+        )
+        _write_olm_chart(tmp_path, tmpl, "nsBase: kube-system\n")
+        (tmp_path / "templates" / "_lib.tpl").write_text(lib)
+        findings = self._namespace_findings(tmp_path)
+        assert [(f["rule_id"], f["namespace"]) for f in findings] == [("HLM-OLM-003", "kube-system")]
+
     def test_origin_line_is_include_line(self, tmp_path):
         host = _write_olm_chart(tmp_path, (
             '{{ include "chart.subscription" (dict "name" "op" '

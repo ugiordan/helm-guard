@@ -78,7 +78,7 @@ def resolve_literal(value: Value, values: dict) -> str | None:
     if value.literal is not None:
         return value.literal if _PLAIN_FIELD.fullmatch(value.literal) else None
     source = value.source
-    if not source or not source.startswith(".Values."):
+    if not source or not source.startswith(".Values.") or not value.definite:
         return None
     node = walk_values(source, values)
     return node if isinstance(node, str) and _PLAIN_FIELD.fullmatch(node) else None
@@ -91,7 +91,7 @@ def resolve_truthy(value: Value, values: dict) -> bool | None:
     if value.literal is not None:
         return truthy(value)
     source = value.source
-    if not source or not source.startswith(".Values."):
+    if not source or not source.startswith(".Values.") or not value.definite:
         return None
     node = walk_values(source, values)
     if node is _MISSING:
